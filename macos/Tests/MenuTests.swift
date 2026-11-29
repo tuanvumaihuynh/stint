@@ -29,7 +29,7 @@ final class MenuTests: XCTestCase {
     }
 
     func testCommandsHaveTitlesAndKeys() {
-        XCTAssertEqual(commandTitle(command: .settings), "Settings…")
+        XCTAssertEqual(commandTitle(command: .openStint), "Open Stint")
         XCTAssertEqual(commandKey(command: .quit), "q")
     }
 }

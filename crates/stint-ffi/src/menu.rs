@@ -62,7 +62,6 @@ pub enum Command {
     Refresh,
     AddAccount,
     OpenStint,
-    Settings,
     Quit,
 }
 
@@ -72,7 +71,6 @@ impl Command {
             Self::Refresh => "Refresh",
             Self::AddAccount => "Add Account…",
             Self::OpenStint => "Open Stint",
-            Self::Settings => "Settings…",
             Self::Quit => "Quit Stint",
         }
     }
@@ -83,7 +81,6 @@ impl Command {
             Self::Refresh => "r",
             Self::AddAccount => "",
             Self::OpenStint => "o",
-            Self::Settings => ",",
             Self::Quit => "q",
         }
     }
@@ -138,7 +135,6 @@ pub(crate) fn entries(data: &MenuData, now: Timestamp) -> Vec<Entry> {
     rows.extend([
         Entry::Separator,
         command(Command::OpenStint, None, true),
-        command(Command::Settings, None, true),
         Entry::Separator,
         command(Command::Quit, None, true),
     ]);

@@ -179,9 +179,9 @@ impl Stint {
         let menu_bar = *self.menu_bar();
         let pinned = pin::effective(&state.accounts, menu_bar.pinned);
         let account = state.accounts.iter().find(|a| Some(a.id) == pinned);
-        let offline = menu::is_offline(&state.accounts);
         let mut menu = menu_of(&shown, state.refreshing, pinned, Timestamp::now());
-        menu.status_text = pin::status_text(account, menu_bar.style, offline);
+        // The same offline state as the dimmed icon, so both agree.
+        menu.status_text = pin::status_text(account, menu_bar.style, menu.offline);
         menu
     }
 
@@ -276,20 +276,10 @@ impl Stint {
     pub fn remove_account(&self, id: i64) -> Result<(), StintError> {
         let id = AccountId::new(id);
         let mut state = self.state();
-        let mut menu_bar = self.menu_bar();
-        if menu_bar.pinned == Some(id) {
-            // Cleared rather than moved, so the first account is pinned until one is chosen.
-            menu_bar.pinned = None;
-            if let Some(store) = state.store_mut()
-                && let Err(err) = store.set_setting(pin::PIN_SETTING, "")
-            {
-                eprintln!("stint: forget the pinned account: {err}");
-            }
-        }
-        drop(menu_bar);
         let Some(store) = state.store_mut() else {
             state.accounts.retain(|account| account.id != id);
             drop(state);
+            self.forget_pin(None, id);
             self.listener.changed();
             return Ok(());
         };
@@ -302,6 +292,7 @@ impl Stint {
         store
             .remove_account(id)
             .map_err(|err| signin::store_failure(&err))?;
+        self.forget_pin(Some(store), id);
         state.reload();
         drop(state);
         if let Some(key) = key
@@ -393,6 +384,21 @@ impl Stint {
     fn refresh_due(&self) -> bool {
         let minutes = self.refresh_minutes.load(Ordering::SeqCst);
         self.last_refresh().elapsed() >= Duration::from_secs(u64::from(minutes) * 60)
+    }
+
+    /// Forgets the pin of removed account `id`. Cleared rather than moved, so the first
+    /// account is pinned until one is chosen.
+    fn forget_pin(&self, store: Option<&mut SqliteStore>, id: AccountId) {
+        let mut menu_bar = self.menu_bar();
+        if menu_bar.pinned != Some(id) {
+            return;
+        }
+        menu_bar.pinned = None;
+        if let Some(store) = store
+            && let Err(err) = store.set_setting(pin::PIN_SETTING, "")
+        {
+            eprintln!("stint: forget the pinned account: {err}");
+        }
     }
 
     /// Changes one account in the database, or in place for made-up accounts.

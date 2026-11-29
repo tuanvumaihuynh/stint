@@ -146,7 +146,8 @@ final class StatusMenuController: NSObject, NSMenuDelegate {
     }
 
     @objc private func pinAccount(_ sender: NSMenuItem) {
-        guard sender.state != .on, let id = sender.representedObject as? NSNumber else { return }
+        // Saved even when already marked: the mark may be the first-account fallback.
+        guard let id = sender.representedObject as? NSNumber else { return }
         pin(id.int64Value)
     }
 

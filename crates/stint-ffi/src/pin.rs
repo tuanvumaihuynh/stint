@@ -75,8 +75,8 @@ pub(crate) fn status_text(
     let shown = windows
         .iter()
         .find(|w| w.scope.is_none() && w.kind == WindowKind::FiveHour)
-        .or_else(|| windows.iter().find(|w| w.scope.is_none()))
         .or_else(|| windows.iter().find(|w| w.kind == WindowKind::FiveHour))
+        .or_else(|| windows.iter().find(|w| w.scope.is_none()))
         .or_else(|| windows.first());
     match shown {
         Some(window) if current => Some(format!("{:.0}%", window.used.get())),
@@ -149,6 +149,22 @@ mod tests {
         // Only model groups: the first group's 5-hour window.
         let groups = accounts("antigravity");
         assert_eq!(text(&groups[0]).as_deref(), Some("20%"));
+    }
+
+    #[test]
+    fn status_text_prefers_a_scoped_five_hour_window_over_another_window() {
+        let mut account = accounts("default")[0].clone();
+        // A weekly plan-wide window, and a 5-hour window only for one limit.
+        account.windows.retain(|w| w.kind != WindowKind::FiveHour);
+        let mut scoped = accounts("default")[0]
+            .windows
+            .iter()
+            .find(|w| w.kind == WindowKind::FiveHour)
+            .cloned()
+            .unwrap();
+        scoped.scope = Some("Extra".to_owned());
+        account.windows.push(scoped);
+        assert_eq!(text(&account).as_deref(), Some("77%"));
     }
 
     #[test]

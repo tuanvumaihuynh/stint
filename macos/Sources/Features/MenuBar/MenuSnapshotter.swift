@@ -62,6 +62,9 @@
                     let file = directory.appendingPathComponent("menu-\(scenario)-\(mode).png")
                     try photograph(to: file)
                     print("wrote \(file.path)")
+                    let item = directory.appendingPathComponent("status-item-\(scenario)-\(mode).png")
+                    try Self.captureStatusItem(controller.statusButton, dark: mode == "dark", to: item)
+                    print("wrote \(item.path)")
                 }
                 // A scheduled check found a new version.
                 current = mockMenu(scenario: "default")
@@ -92,7 +95,7 @@
         }
 
         private static func captureMenu(to file: URL) throws {
-            guard let window = menuWindow() else { throw SnapshotError("no open menu window") }
+            guard let window = ownWindow(layer: menuWindowLayer) else { throw SnapshotError("no open menu window") }
             guard let image = createWindowImage(window) else {
                 throw SnapshotError("capture the menu window")
             }
@@ -103,13 +106,69 @@
             try png.write(to: file)
         }
 
-        /// The window number of this process's open menu.
-        private static func menuWindow() -> CGWindowID? {
+        /// The status item as the menu bar draws it: the template icon and the title in the
+        /// label color of the appearance, dimmed as the button is, over a plain bar color.
+        /// Drawn here because the menu bar's own window cannot be captured.
+        private static func captureStatusItem(_ button: NSStatusBarButton?, dark: Bool, to file: URL) throws {
+            guard let button, let icon = button.image else { throw SnapshotError("no status item button") }
+            let scale: CGFloat = 2
+            let height: CGFloat = 24
+            let padding: CGFloat = 8
+            let gap: CGFloat = 4
+            let title = NSAttributedString(string: button.title, attributes: [.font: button.font as Any])
+            let titleWidth = button.title.isEmpty ? 0 : gap + ceil(title.size().width)
+            let size = NSSize(width: 2 * padding + icon.size.width + titleWidth, height: height)
+            guard
+                let output = NSBitmapImageRep(
+                    bitmapDataPlanes: nil, pixelsWide: Int(size.width * scale), pixelsHigh: Int(size.height * scale),
+                    bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                    colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+                )
+            else { throw SnapshotError("draw the status item") }
+            // Points, so the drawing fills the bitmap at 2x.
+            output.size = size
+            guard let context = NSGraphicsContext(bitmapImageRep: output) else {
+                throw SnapshotError("draw the status item")
+            }
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = context
+            NSAppearance(named: dark ? .darkAqua : .aqua)?.performAsCurrentDrawingAppearance {
+                NSColor(white: dark ? 0.13 : 0.93, alpha: 1).setFill()
+                NSRect(origin: .zero, size: size).fill()
+                let ink = NSColor.labelColor.withAlphaComponent(button.alphaValue)
+                let iconRect = NSRect(
+                    x: padding, y: (height - icon.size.height) / 2, width: icon.size.width, height: icon.size.height
+                )
+                // A template image is drawn as a mask in the ink color.
+                let tinted = NSImage(size: icon.size, flipped: false) { rect in
+                    icon.draw(in: rect)
+                    ink.set()
+                    rect.fill(using: .sourceIn)
+                    return true
+                }
+                tinted.draw(in: iconRect)
+                if !button.title.isEmpty {
+                    let inked = NSAttributedString(
+                        string: button.title, attributes: [.font: button.font as Any, .foregroundColor: ink]
+                    )
+                    let textSize = inked.size()
+                    inked.draw(at: NSPoint(x: iconRect.maxX + gap, y: (height - textSize.height) / 2))
+                }
+            }
+            NSGraphicsContext.restoreGraphicsState()
+            guard let png = output.representation(using: .png, properties: [:]) else {
+                throw SnapshotError("encode the status item as PNG")
+            }
+            try png.write(to: file)
+        }
+
+        /// The window number of this process's on-screen window at `layer`.
+        private static func ownWindow(layer: Int) -> CGWindowID? {
             let pid = Int(ProcessInfo.processInfo.processIdentifier)
             let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]]
             return windows?.first { info in
                 info[kCGWindowOwnerPID as String] as? Int == pid
-                    && info[kCGWindowLayer as String] as? Int == menuWindowLayer
+                    && info[kCGWindowLayer as String] as? Int == layer
             }.flatMap { $0[kCGWindowNumber as String] as? CGWindowID }
         }
 

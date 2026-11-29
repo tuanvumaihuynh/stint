@@ -262,6 +262,11 @@ final class StatusMenuController: NSObject, NSMenuDelegate {
             statusMenu.cancelTracking()
         }
 
+        /// The button drawn in the menu bar.
+        var statusButton: NSStatusBarButton? {
+            statusItem.button
+        }
+
         /// Draws the menu in `appearance` instead of the system one.
         func setAppearance(_ appearance: NSAppearance?) {
             statusMenu.appearance = appearance

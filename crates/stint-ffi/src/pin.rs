@@ -62,9 +62,8 @@ pub(crate) fn status_text(
     if style == MenuBarStyle::Icon {
         return None;
     }
-    let Some(account) = account else {
-        return Some(NO_READING.to_owned());
-    };
+    // No accounts yet: the icon alone, as before any account was added.
+    let account = account?;
     // Offline as a whole keeps the last numbers, as the menu does; the icon is dimmed.
     let current = match &account.error {
         None => true,
@@ -176,10 +175,7 @@ mod tests {
         let mut fresh = list[0].clone();
         fresh.windows.clear();
         assert_eq!(text(&fresh).as_deref(), Some("—"));
-        assert_eq!(
-            status_text(None, MenuBarStyle::IconPercent, false).as_deref(),
-            Some("—")
-        );
+        assert_eq!(status_text(None, MenuBarStyle::IconPercent, false), None);
 
         let cached = accounts("offline");
         assert_eq!(

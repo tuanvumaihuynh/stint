@@ -42,15 +42,13 @@ pub struct CodexLogin {
     pub(crate) last_refresh_ms: Option<i64>,
 }
 
-/// A Google login Stint signed in itself for Antigravity.
+/// A Google login agy saved for Antigravity, kept whole as agy wrote it.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AntigravityLogin {
-    pub(crate) access_token: String,
-    pub(crate) refresh_token: String,
-    /// When the access token expires, in Unix milliseconds.
-    pub(crate) expires_at_ms: Option<i64>,
-    /// The Google account's stable id, which stays the same when its email changes.
-    pub(crate) subject: Option<String>,
+    /// agy's token file. `None` for a login saved before Stint signed in through agy,
+    /// which has to sign in again.
+    #[serde(default)]
+    pub(crate) agy: Option<serde_json::Value>,
 }
 
 // Tokens never reach logs.
@@ -69,7 +67,7 @@ impl fmt::Debug for Credential {
                 .finish_non_exhaustive(),
             Self::Antigravity(login) => f
                 .debug_struct("Antigravity")
-                .field("expires_at_ms", &login.expires_at_ms)
+                .field("from_agy", &login.agy.is_some())
                 .finish_non_exhaustive(),
         }
     }
@@ -299,6 +297,17 @@ mod tests {
             .arg(&keychain)
             .status()
             .unwrap();
+    }
+
+    #[test]
+    fn antigravity_logins_from_before_agy_still_load() {
+        let old = r#"{"version":1,"provider":"antigravity","access_token":"a",
+            "refresh_token":"r","expires_at_ms":1790000000000,"subject":"s"}"#;
+        let record: Record = serde_json::from_str(old).unwrap();
+        assert_eq!(
+            record.credential,
+            Credential::Antigravity(AntigravityLogin { agy: None })
+        );
     }
 
     #[test]

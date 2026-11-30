@@ -60,6 +60,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             exit(0)
         }
         quitOnTerminationSignal()
+        EditShortcuts.install()
         let updates = Updates.start()
         let statusMenu = StatusMenuController(
             menu: { core.menu() },
@@ -127,5 +128,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         #else
             return nil
         #endif
+    }
+}
+
+/// Stint has no app menu, so no Edit menu routes the standard editing shortcuts: without
+/// this, ⌘V does nothing in the window's text fields, such as a pasted sign-in code.
+@MainActor
+private enum EditShortcuts {
+    private static var monitor: Any?
+
+    static func install() {
+        guard monitor == nil else { return }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            guard flags == .command || flags == [.command, .shift],
+                let key = event.charactersIgnoringModifiers?.lowercased(),
+                let action = action(for: key, shift: flags.contains(.shift))
+            else { return event }
+            // Sent to the key window's first responder; unhandled keys go on as usual.
+            return NSApp.sendAction(action, to: nil, from: nil) ? nil : event
+        }
+    }
+
+    private static func action(for key: String, shift: Bool) -> Selector? {
+        switch (key, shift) {
+        case ("x", false): #selector(NSText.cut(_:))
+        case ("c", false): #selector(NSText.copy(_:))
+        case ("v", false): #selector(NSText.paste(_:))
+        case ("a", false): #selector(NSText.selectAll(_:))
+        case ("z", false): Selector(("undo:"))
+        case ("z", true): Selector(("redo:"))
+        default: nil
+        }
     }
 }

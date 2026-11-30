@@ -33,10 +33,8 @@ pub enum ProviderError {
     Unsupported(String),
     #[error("the account is not set up for this: {0}")]
     AccountSetup(String),
-    #[error("port {0} is in use by another app's sign-in; close it and try again")]
-    CallbackPortBusy(u16),
-    #[error("the sign-in was refused: {0}")]
-    SignInRefused(&'static str),
+    #[error("the provider's CLI did not finish: {0}")]
+    CliFailed(String),
     #[error("usage answer is for another account than the signed-in one")]
     AccountMismatch,
     #[error("provider answered HTTP {status}")]

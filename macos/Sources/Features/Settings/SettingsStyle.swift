@@ -79,6 +79,12 @@ extension Provider {
         }
     }
 
+    /// Whether the sign-in asks for a code pasted from the browser: always for
+    /// Antigravity, and as a fallback for Claude.
+    var takesPastedCode: Bool {
+        self == .claude || self == .antigravity
+    }
+
     /// Whether Stint can add accounts of this provider yet.
     var available: Bool {
         true

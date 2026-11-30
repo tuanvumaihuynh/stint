@@ -1,8 +1,8 @@
-//! Signs accounts in, through the providers' own CLIs or in the browser, keeps their logins in the Keychain,
+//! Signs accounts in through the providers' own CLIs, keeps their logins in the Keychain,
 //! and reads their live subscription quota.
 
 mod accounts;
-pub mod antigravity;
+mod antigravity;
 mod claude;
 mod codex;
 mod credential;

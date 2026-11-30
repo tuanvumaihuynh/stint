@@ -1,334 +1,335 @@
-//! Google Antigravity accounts. Stint signs them in itself with Antigravity's OAuth client
-//! (see [`Authorization`]) and reads quota from the Cloud Code API Antigravity uses.
+//! Google Antigravity accounts, read through Antigravity's own CLI, `agy`.
+//!
+//! Every sign-in and every quota read runs agy with a private home and file token
+//! storage, so it never reads or changes the person's own agy login or its Keychain item.
+//! agy renews an expired access token itself while it reads quota; Stint keeps what agy
+//! leaves behind.
 
-mod oauth;
-mod quota;
+mod login;
+mod usage;
 
-use jiff::{SignedDuration, Timestamp};
-use reqwest::StatusCode;
-use reqwest::header::{CONTENT_TYPE, HeaderMap, USER_AGENT};
-use serde::Deserialize;
-use serde_json::json;
+use std::ffi::OsStr;
+use std::fs;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
 use stint_core::QuotaWindow;
-
-pub use oauth::Authorization;
 
 use crate::credential::{AntigravityLogin, Credential};
 use crate::error::ProviderError;
-use crate::http;
-use crate::signin::Enrolled;
+use crate::signin::{self, Enrolled};
 
-// Antigravity's consumer OAuth client. Installed-app secrets are public by design.
-const CLIENT_ID: &str = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com";
-const CLIENT_SECRET: &str = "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";
-const SCOPES: [&str; 6] = [
-    "openid",
-    "https://www.googleapis.com/auth/cloud-platform",
-    "https://www.googleapis.com/auth/userinfo.email",
-    "https://www.googleapis.com/auth/userinfo.profile",
-    "https://www.googleapis.com/auth/cclog",
-    "https://www.googleapis.com/auth/experimentsandconfigs",
+pub(crate) const PROGRAM: &str = "agy";
+// Keeps agy's login in files under its home instead of the Keychain item it shares.
+const FILE_STORAGE: &str = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE";
+// Variables that would point agy at an API key instead of the account's Google login.
+const UNSET: [&str; 3] = [
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "GOOGLE_GENAI_USE_VERTEXAI",
 ];
-const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
-const USERINFO_URL: &str = "https://openidconnect.googleapis.com/v1/userinfo";
-const CLOUD_CODE: &str = "https://daily-cloudcode-pa.googleapis.com/v1internal";
-// Which model groups Google reports depends on the client it believes is asking.
-const CLIENT_VERSION: &str = "antigravity/hub/2.24.0";
-const CLIENT_BUILD: &str = "cl=963137146";
-// Renew this long before the access token expires, to absorb clock skew.
-const RENEW_EARLY: SignedDuration = SignedDuration::from_mins(5);
+// Spends no model tokens. Signed out, it asks for a sign-in first.
+const USAGE: [&str; 4] = ["-p", "/usage", "--output-format", "json"];
+// agy refuses an interactive sign-in without a controlling terminal, which an app started
+// from Finder lacks, so the sign-in runs under script(1) to get one.
+const SCRIPT: &str = "/usr/bin/script";
+// agy takes about four seconds; a longer wait means it is stuck.
+const RUN_LIMIT: Duration = Duration::from_secs(90);
+// A run's home older than this was left by a read that never cleaned up, such as one cut
+// short by a crash. It still holds a login, so it is removed.
+const STALE_RUN: Duration = Duration::from_mins(10);
 
-/// Trades the code from a finished browser sign-in for a login, and reads who the account
-/// is and its plan.
-pub async fn enroll(
-    client: &reqwest::Client,
-    authorization: &Authorization,
-    code: &str,
-) -> Result<Enrolled, ProviderError> {
-    let redirect_uri = oauth::redirect_uri();
-    let answer = http::post_form(
-        client,
-        TOKEN_URL,
-        &[
-            ("grant_type", "authorization_code"),
-            ("code", code),
-            ("code_verifier", &authorization.verifier),
-            ("redirect_uri", &redirect_uri),
-            ("client_id", CLIENT_ID),
-            ("client_secret", CLIENT_SECRET),
-        ],
-    )
-    .await?;
-    if !answer.status.is_success() {
-        return Err(token_error(answer.status, &answer.headers, &answer.body));
-    }
-    let tokens = tokens(&answer.body)?;
-    let refresh_token = tokens
-        .refresh_token
-        .filter(|token| !token.is_empty())
-        .ok_or(ProviderError::SignInRefused(
-            "Google returned no refresh token",
-        ))?;
-    let now = Timestamp::now();
-    let mut login = AntigravityLogin {
-        access_token: tokens.access_token,
-        refresh_token,
-        expires_at_ms: expiry(now, tokens.expires_in),
-        subject: None,
-    };
+/// What a quota read found.
+pub(crate) struct Read {
+    pub(crate) windows: Vec<QuotaWindow>,
+    /// The login as agy left it, when agy renewed it during the read.
+    pub(crate) renewed: Option<AntigravityLogin>,
+}
 
-    let identity: UserInfo = serde_json::from_slice(
-        &http::send(client.get(USERINFO_URL).bearer_auth(&login.access_token)).await?,
-    )?;
-    login.subject = identity.sub;
-    let setup = setup(client, &login).await?;
+/// The sign-in to run in `home`: agy asks for a sign-in, prints the Google sign-in link,
+/// reads the code the callback page shows from stdin, then reads quota once.
+pub(crate) fn sign_in_command(agy: &Path, home: &Path) -> Command {
+    let mut command = isolated(SCRIPT, home);
+    command.args(["-q", "/dev/null"]).arg(agy).args(USAGE);
+    command
+}
+
+/// Reads the login a finished sign-in left in `home`.
+pub(crate) fn import(home: &Path) -> Result<Enrolled, ProviderError> {
+    let document = login::load(&login::token_file(home))?;
     Ok(Enrolled {
-        credential: Credential::Antigravity(login),
-        email: identity.email,
-        plan: setup.plan,
+        email: document.email,
+        plan: document.plan,
+        credential: Credential::Antigravity(AntigravityLogin {
+            agy: Some(document.value),
+        }),
     })
 }
 
-pub(crate) async fn usage(
-    client: &reqwest::Client,
+/// Reads an account's quota by running agy with its login in a fresh home under `runs`.
+pub(crate) async fn usage(login: &AntigravityLogin, runs: &Path) -> Result<Read, ProviderError> {
+    let agy = signin::find_program(PROGRAM)?;
+    read(&agy, login, runs).await
+}
+
+async fn read(
+    program: &Path,
     login: &AntigravityLogin,
-) -> Result<Vec<QuotaWindow>, ProviderError> {
-    let setup = setup(client, login).await?;
-    let body = call(
-        client,
-        login,
-        "retrieveUserQuotaSummary",
-        &json!({ "project": setup.project }),
-    )
-    .await?;
-    quota::summary(&body)
-}
+    runs: &Path,
+) -> Result<Read, ProviderError> {
+    // Logins saved before Stint signed in through agy cannot be handed to it.
+    let saved = login.agy.as_ref().ok_or(ProviderError::SignInExpired)?;
+    let saved = login::Document::read(saved.clone())?;
+    remove_stale_runs(runs);
+    let run = Run::create(runs)?;
+    let file = login::token_file(&run.home);
+    login::write(&file, &saved.value)?;
 
-pub(crate) fn renewal_due(login: &AntigravityLogin, now: Timestamp) -> bool {
-    login
-        .expires_at_ms
-        .and_then(|ms| Timestamp::from_millisecond(ms).ok())
-        .is_some_and(|expires_at| expires_at <= now + RENEW_EARLY)
-}
+    let mut command = tokio::process::Command::from(isolated(program, &run.home));
+    command
+        .args(USAGE)
+        .current_dir(&run.work)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(RUN_LIMIT, command.output())
+        .await
+        .map_err(|_| {
+            ProviderError::CliFailed(format!("no answer within {} s", RUN_LIMIT.as_secs()))
+        })?
+        .map_err(ProviderError::io(program))?;
+    let windows = usage::read(&output.stdout, output.status.code())?;
 
-/// Trades the refresh token for a new access token. Google usually keeps the refresh
-/// token, and sends a new one only when it rotates.
-pub(crate) async fn refresh(
-    client: &reqwest::Client,
-    login: &AntigravityLogin,
-    now: Timestamp,
-) -> Result<AntigravityLogin, ProviderError> {
-    let answer = http::post_form(
-        client,
-        TOKEN_URL,
-        &[
-            ("grant_type", "refresh_token"),
-            ("refresh_token", &login.refresh_token),
-            ("client_id", CLIENT_ID),
-            ("client_secret", CLIENT_SECRET),
-        ],
-    )
-    .await?;
-    if !answer.status.is_success() {
-        return Err(token_error(answer.status, &answer.headers, &answer.body));
-    }
-    let tokens = tokens(&answer.body)?;
-    Ok(AntigravityLogin {
-        access_token: tokens.access_token,
-        refresh_token: tokens
-            .refresh_token
-            .filter(|token| !token.is_empty())
-            .unwrap_or_else(|| login.refresh_token.clone()),
-        expires_at_ms: expiry(now, tokens.expires_in),
-        subject: login.subject.clone(),
-    })
-}
-
-async fn setup(
-    client: &reqwest::Client,
-    login: &AntigravityLogin,
-) -> Result<quota::Setup, ProviderError> {
-    let metadata = json!({
-        "metadata": {
-            "ideType": "ANTIGRAVITY",
-            "platform": "PLATFORM_UNSPECIFIED",
-            "pluginType": "GEMINI",
-        }
-    });
-    quota::setup(&call(client, login, "loadCodeAssist", &metadata).await?)
-}
-
-/// Posts to a Cloud Code method as Antigravity does.
-async fn call(
-    client: &reqwest::Client,
-    login: &AntigravityLogin,
-    method: &str,
-    body: &serde_json::Value,
-) -> Result<Vec<u8>, ProviderError> {
-    let request = client
-        .post(format!("{CLOUD_CODE}:{method}"))
-        .bearer_auth(&login.access_token)
-        .header(USER_AGENT, user_agent())
-        .header(CONTENT_TYPE, "application/json")
-        .body(serde_json::to_vec(body)?);
-    let response = request.send().await?;
-    let status = response.status();
-    let headers = response.headers().clone();
-    let body = response.bytes().await?.to_vec();
-    if status == StatusCode::FORBIDDEN {
-        return Err(ProviderError::AccountSetup(
-            forbidden_reason(&body)
-                .unwrap_or_else(|| "Google refused to share the quota".to_owned()),
-        ));
-    }
-    http::check_status(status, &headers)?;
-    Ok(body)
-}
-
-fn user_agent() -> String {
-    let arch = if cfg!(target_arch = "aarch64") {
-        "arm64"
-    } else {
-        "amd64"
-    };
-    format!("{CLIENT_VERSION} (aidev_client; os_type=darwin; arch={arch}; {CLIENT_BUILD})")
-}
-
-fn expiry(now: Timestamp, expires_in: Option<i64>) -> Option<i64> {
-    let seconds = expires_in.filter(|seconds| *seconds > 0)?;
-    Some((now + SignedDuration::from_secs(seconds)).as_millisecond())
-}
-
-/// Reads a token answer. A parse error could quote the tokens, so it says nothing more.
-fn tokens(body: &[u8]) -> Result<TokenResponse, ProviderError> {
-    serde_json::from_slice(body)
-        .map_err(|_| ProviderError::SignInRefused("Google sent a token answer Stint cannot read"))
-}
-
-#[derive(Deserialize)]
-struct TokenResponse {
-    access_token: String,
-    refresh_token: Option<String>,
-    expires_in: Option<i64>,
-}
-
-#[derive(Deserialize)]
-struct UserInfo {
-    sub: Option<String>,
-    email: Option<String>,
-}
-
-/// A refused grant means signing in again; anything else keeps the login.
-fn token_error(status: StatusCode, headers: &HeaderMap, body: &[u8]) -> ProviderError {
-    let code = serde_json::from_slice::<serde_json::Value>(body)
+    let renewed = login::load(&file)
         .ok()
-        .and_then(|value| value.get("error")?.as_str().map(str::to_owned));
-    match code.as_deref() {
-        Some("invalid_grant") => ProviderError::SignInExpired,
-        Some("invalid_client" | "unauthorized_client" | "redirect_uri_mismatch") => {
-            ProviderError::SignInRefused("Google no longer accepts this sign-in client")
+        .filter(|left| left.value != saved.value && left.email == saved.email)
+        .map(|left| AntigravityLogin {
+            agy: Some(left.value),
+        });
+    Ok(Read { windows, renewed })
+}
+
+fn isolated(program: impl AsRef<OsStr>, home: &Path) -> Command {
+    let mut command = Command::new(program);
+    command.env("HOME", home).env(FILE_STORAGE, "1");
+    for name in UNSET {
+        command.env_remove(name);
+    }
+    command
+}
+
+// Runs end within `RUN_LIMIT`, so one past `STALE_RUN` belongs to no live read.
+fn remove_stale_runs(runs: &Path) {
+    let Ok(entries) = fs::read_dir(runs) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let stale = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|modified| modified.elapsed().is_ok_and(|age| age > STALE_RUN));
+        if stale && let Err(err) = fs::remove_dir_all(entry.path()) {
+            eprintln!("stint: remove {}: {err}", entry.path().display());
         }
-        _ => match http::check_status(status, headers) {
-            Err(ProviderError::TokenExpired) | Ok(()) => ProviderError::Status {
-                status: status.as_u16(),
-            },
-            Err(err) => err,
-        },
     }
 }
 
-/// The reason in a Google API error, such as `VALIDATION_REQUIRED`, with its message.
-fn forbidden_reason(body: &[u8]) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
-    let error = value.get("error")?;
-    let reason = error
-        .get("details")?
-        .as_array()?
-        .iter()
-        .find_map(|detail| detail.get("reason")?.as_str());
-    let message = error.get("message").and_then(serde_json::Value::as_str);
-    match (reason, message) {
-        (Some(reason), Some(message)) => Some(format!("{reason}: {message}")),
-        (Some(text), None) | (None, Some(text)) => Some(text.to_owned()),
-        (None, None) => None,
+/// A private home and working directory for one quota read, removed when dropped.
+struct Run {
+    root: PathBuf,
+    home: PathBuf,
+    work: PathBuf,
+}
+
+impl Run {
+    fn create(runs: &Path) -> Result<Self, ProviderError> {
+        let root = runs.join(signin::random_name());
+        let (home, work) = (root.join("home"), root.join("work"));
+        for dir in [&home, &work] {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+                .map_err(ProviderError::io(dir))?;
+        }
+        Ok(Self { root, home, work })
+    }
+}
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        if let Err(err) = fs::remove_dir_all(&self.root) {
+            eprintln!("stint: remove {}: {err}", self.root.display());
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsString;
+
+    use serde_json::json;
+
     use super::*;
 
-    fn now() -> Timestamp {
-        Timestamp::from_second(1_790_000_000).unwrap()
+    fn saved() -> serde_json::Value {
+        json!({
+            "token": {
+                "access_token": "old-access",
+                "token_type": "Bearer",
+                "refresh_token": "refresh",
+                "expiry": "2026-11-30T09:00:00+07:00",
+                "expires_in": 3599
+            },
+            "auth_method": "consumer",
+            "id_token_email": "someone@example.com"
+        })
     }
 
-    fn login(expires_in_secs: i64) -> AntigravityLogin {
-        AntigravityLogin {
-            access_token: "old-access".into(),
-            refresh_token: "old-refresh".into(),
-            expires_at_ms: Some(
-                (now() + SignedDuration::from_secs(expires_in_secs)).as_millisecond(),
-            ),
-            subject: Some("sub-1".into()),
-        }
+    fn login() -> AntigravityLogin {
+        AntigravityLogin { agy: Some(saved()) }
     }
 
-    #[test]
-    fn renewal_follows_expiry() {
-        assert!(renewal_due(&login(60), now()));
-        assert!(!renewal_due(&login(3600), now()));
-        let unknown = AntigravityLogin {
-            expires_at_ms: None,
-            ..login(0)
+    // Plays agy: checks it was isolated, prints `reply`, and may renew the login in place.
+    fn fake_agy(dir: &Path, reply: &str, renew: bool, exit: i32) -> PathBuf {
+        let renewed = if renew {
+            let mut value = saved();
+            value["token"]["access_token"] = json!("new-access");
+            format!(
+                "printf '%s' '{value}' > \"$HOME/.gemini/antigravity-cli/antigravity-oauth-token\""
+            )
+        } else {
+            String::new()
         };
-        assert!(!renewal_due(&unknown, now()));
-    }
-
-    #[test]
-    fn refused_grants_mean_sign_in_again() {
-        let headers = HeaderMap::new();
-        assert!(matches!(
-            token_error(
-                StatusCode::BAD_REQUEST,
-                &headers,
-                br#"{"error":"invalid_grant"}"#
-            ),
-            ProviderError::SignInExpired
-        ));
-        assert!(matches!(
-            token_error(
-                StatusCode::UNAUTHORIZED,
-                &headers,
-                br#"{"error":"invalid_client"}"#
-            ),
-            ProviderError::SignInRefused(_)
-        ));
-        assert!(matches!(
-            token_error(StatusCode::BAD_GATEWAY, &headers, b""),
-            ProviderError::Status { status: 502 }
-        ));
-    }
-
-    #[test]
-    fn unreadable_token_answers_never_quote_them() {
-        let err = tokens(br#"{"access_token":12345678}"#).err().unwrap();
-        assert!(!err.to_string().contains("12345678"));
-    }
-
-    #[test]
-    fn forbidden_answers_keep_their_reason() {
-        let body = br#"{"error":{"code":403,"status":"PERMISSION_DENIED","message":"Verify your account.",
-            "details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"VALIDATION_REQUIRED"}]}}"#;
-        assert_eq!(
-            forbidden_reason(body).as_deref(),
-            Some("VALIDATION_REQUIRED: Verify your account.")
+        let script = format!(
+            "#!/bin/sh
+             [ \"${FILE_STORAGE}\" = 1 ] || exit 9
+             [ -z \"$GEMINI_API_KEY\" ] || exit 9
+             grep -q refresh \"$HOME/.gemini/antigravity-cli/antigravity-oauth-token\" || exit 8
+             {renewed}
+             cat '{reply}'
+             exit {exit}"
         );
-        assert_eq!(forbidden_reason(b"nope"), None);
+        let path = dir.join("agy");
+        fs::write(&path, script).unwrap();
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+        fs::set_permissions(&path, permissions).unwrap();
+        path
+    }
+
+    fn run(agy: &Path, login: &AntigravityLogin, runs: &Path) -> Result<Read, ProviderError> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(read(agy, login, runs))
+    }
+
+    fn testdata(name: &str) -> String {
+        format!(
+            "{}/src/antigravity/testdata/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        )
     }
 
     #[test]
-    fn user_agent_names_the_mac() {
-        assert!(user_agent().starts_with("antigravity/hub/"));
-        assert!(user_agent().contains("os_type=darwin"));
+    fn reads_quota_and_keeps_a_renewed_login() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let runs = dir.path().join("runs");
+        let agy = fake_agy(dir.path(), &testdata("usage.json"), true, 0);
+        let read = run(&agy, &login(), &runs).unwrap();
+        assert_eq!(read.windows.len(), 4);
+        let renewed = read.renewed.unwrap().agy.unwrap();
+        assert_eq!(renewed["token"]["access_token"], "new-access");
+        // The run's home is gone.
+        assert_eq!(fs::read_dir(&runs).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn stale_runs_are_removed_and_fresh_ones_kept() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (stale, fresh) = (dir.path().join("stale"), dir.path().join("fresh"));
+        fs::create_dir_all(stale.join("home")).unwrap();
+        fs::create_dir_all(&fresh).unwrap();
+        let old = std::time::SystemTime::now() - STALE_RUN - Duration::from_secs(60);
+        fs::File::open(&stale).unwrap().set_modified(old).unwrap();
+        remove_stale_runs(dir.path());
+        assert!(!stale.exists());
+        assert!(fresh.exists());
+    }
+
+    #[test]
+    fn an_unchanged_login_is_not_saved_again() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agy = fake_agy(dir.path(), &testdata("usage.json"), false, 0);
+        let read = run(&agy, &login(), &dir.path().join("runs")).unwrap();
+        assert!(read.renewed.is_none());
+    }
+
+    #[test]
+    fn a_signed_out_answer_means_sign_in_again() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agy = fake_agy(dir.path(), &testdata("usage_signed_out.json"), false, 1);
+        let err = run(&agy, &login(), &dir.path().join("runs")).err().unwrap();
+        assert!(matches!(err, ProviderError::SignInExpired), "{err}");
+    }
+
+    #[test]
+    fn logins_from_before_agy_must_sign_in_again() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agy = fake_agy(dir.path(), &testdata("usage.json"), false, 0);
+        let old = AntigravityLogin { agy: None };
+        let err = run(&agy, &old, &dir.path().join("runs")).err().unwrap();
+        assert!(matches!(err, ProviderError::SignInExpired), "{err}");
+    }
+
+    #[test]
+    fn import_reads_the_login_agy_saved() {
+        let dir = tempfile::TempDir::new().unwrap();
+        login::write(&login::token_file(dir.path()), &saved()).unwrap();
+        let enrolled = import(dir.path()).unwrap();
+        assert_eq!(enrolled.email.as_deref(), Some("someone@example.com"));
+        assert_eq!(enrolled.plan, None);
+        assert!(
+            matches!(&enrolled.credential, Credential::Antigravity(login) if login.agy == Some(saved()))
+        );
+        let empty = tempfile::TempDir::new().unwrap();
+        assert!(matches!(
+            import(empty.path()),
+            Err(ProviderError::AuthMissing)
+        ));
+    }
+
+    #[test]
+    fn sign_in_runs_agy_under_a_terminal_in_the_private_home() {
+        let home = Path::new("/private/home");
+        let command = sign_in_command(Path::new("/bin/agy"), home);
+        assert_eq!(command.get_program(), SCRIPT);
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(
+            args,
+            [
+                "-q",
+                "/dev/null",
+                "/bin/agy",
+                "-p",
+                "/usage",
+                "--output-format",
+                "json"
+            ]
+        );
+        let env = |name: &str| {
+            command
+                .get_envs()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.map(OsStr::to_owned))
+        };
+        assert_eq!(env("HOME"), Some(Some(OsString::from(home))));
+        assert_eq!(env(FILE_STORAGE), Some(Some(OsString::from("1"))));
+        assert_eq!(env("GEMINI_API_KEY"), Some(None));
     }
 }

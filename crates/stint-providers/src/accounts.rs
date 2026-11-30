@@ -11,6 +11,8 @@ use crate::credential::{Credential, Vault};
 use crate::error::ProviderError;
 
 const LOCK_DIR: &str = "locks";
+// Private homes agy reads Antigravity quota in, one per read.
+const RUNS_DIR: &str = "runs";
 // A rotated login that could not be saved is lost, so saving is retried.
 const SAVE_ATTEMPTS: usize = 3;
 
@@ -21,16 +23,18 @@ pub struct Accounts {
     client: reqwest::Client,
     vault: Vault,
     lock_dir: PathBuf,
+    runs_dir: PathBuf,
 }
 
 impl Accounts {
     /// `data_dir` holds the lock files that keep two Stint processes from renewing the
-    /// same login at once.
+    /// same login at once, and the private homes agy runs in.
     pub fn new(client: reqwest::Client, vault: Vault, data_dir: &Path) -> Self {
         Self {
             client,
             vault,
             lock_dir: data_dir.join(LOCK_DIR),
+            runs_dir: data_dir.join(RUNS_DIR),
         }
     }
 
@@ -38,10 +42,22 @@ impl Accounts {
     ///
     /// A login due for renewal is renewed first, and one the provider rejects is renewed
     /// once and retried. The lock is held from loading the login until any renewal is
-    /// saved, so a second process waits and then uses the renewed login.
+    /// saved, so a second process waits and then uses the renewed login. agy renews
+    /// Antigravity logins itself while it reads quota.
     pub async fn fetch(&self, key: &str) -> Result<Vec<QuotaWindow>, ProviderError> {
         let _lock = self.lock(key)?;
         let mut credential = self.vault.load(key)?;
+        if let Credential::Antigravity(login) = &credential {
+            let read = antigravity::usage(login, &self.runs_dir).await?;
+            if let Some(renewed) = read.renewed {
+                // agy keeps the refresh token when it renews (checked on agy 1.5.20), so
+                // the saved login still renews next time and a failed save loses nothing.
+                if let Err(err) = self.save(key, &Credential::Antigravity(renewed)) {
+                    eprintln!("stint: save renewed login {key}: {err}");
+                }
+            }
+            return Ok(read.windows);
+        }
         let mut renewed = false;
         if renewal_due(&credential, Timestamp::now()) {
             credential = self.renew(key, &credential).await?;
@@ -67,19 +83,21 @@ impl Accounts {
             Credential::Codex(login) => {
                 Credential::Codex(codex::refresh(&self.client, login, now).await?)
             }
-            Credential::Antigravity(login) => {
-                Credential::Antigravity(antigravity::refresh(&self.client, login, now).await?)
-            }
+            Credential::Antigravity(_) => return Err(agy_only()),
         };
-        let mut saved = self.vault.save(key, &renewed);
+        self.save(key, &renewed)?;
+        Ok(renewed)
+    }
+
+    fn save(&self, key: &str, credential: &Credential) -> Result<(), ProviderError> {
+        let mut saved = self.vault.save(key, credential);
         for _ in 1..SAVE_ATTEMPTS {
             if saved.is_ok() {
                 break;
             }
-            saved = self.vault.save(key, &renewed);
+            saved = self.vault.save(key, credential);
         }
-        saved?;
-        Ok(renewed)
+        saved
     }
 
     fn lock(&self, key: &str) -> Result<File, ProviderError> {
@@ -95,7 +113,7 @@ fn renewal_due(credential: &Credential, now: Timestamp) -> bool {
     match credential {
         Credential::Claude(login) => claude::renewal_due(login, now),
         Credential::Codex(login) => codex::renewal_due(login, now),
-        Credential::Antigravity(login) => antigravity::renewal_due(login, now),
+        Credential::Antigravity(_) => false,
     }
 }
 
@@ -106,8 +124,13 @@ async fn usage(
     match credential {
         Credential::Claude(login) => claude::usage(client, login).await,
         Credential::Codex(login) => codex::usage(client, login).await,
-        Credential::Antigravity(login) => antigravity::usage(client, login).await,
+        Credential::Antigravity(_) => Err(agy_only()),
     }
+}
+
+// `fetch` reads Antigravity accounts through agy before these run.
+fn agy_only() -> ProviderError {
+    ProviderError::Unsupported("Antigravity accounts are read through agy".into())
 }
 
 // A freshly renewed token that is still rejected means the account must sign in again.

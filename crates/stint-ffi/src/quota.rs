@@ -17,6 +17,8 @@ pub(crate) enum FetchError {
     Offline,
     /// The provider needs the account set up in its own app before it shares quota.
     NeedsSetup,
+    /// The provider's CLI, which reads the account, is not installed.
+    CliMissing,
 }
 
 /// One tracked account and its last known quota. A failed refresh keeps the old windows.
@@ -196,6 +198,7 @@ fn fetch_error(err: &ProviderError, now: Timestamp) -> FetchError {
             retry_at: retry_after.map(|wait| now + wait),
         },
         ProviderError::AccountSetup(_) => FetchError::NeedsSetup,
+        ProviderError::CliMissing(_) => FetchError::CliMissing,
         // Anything else is retried on the next refresh, like an unreachable provider.
         _ => FetchError::Offline,
     }
@@ -274,6 +277,10 @@ mod tests {
         assert_eq!(
             fetch_error(&ProviderError::Status { status: 502 }, now),
             FetchError::Offline
+        );
+        assert_eq!(
+            fetch_error(&ProviderError::CliMissing("agy"), now),
+            FetchError::CliMissing
         );
     }
 }

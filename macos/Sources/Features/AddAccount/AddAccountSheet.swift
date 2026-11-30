@@ -119,8 +119,8 @@ private struct ProviderStep: View {
             .groupBox()
             if flow.provider == .antigravity {
                 Label(
-                    "Uses Google's internal API. Google may restrict accounts that use third-party tools.",
-                    systemImage: "exclamationmark.triangle"
+                    "Signs in through the Antigravity CLI (agy), which needs to be installed.",
+                    systemImage: "terminal"
                 )
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
@@ -245,7 +245,9 @@ private struct WaitingStep: View {
                 .font(.headline)
             (Text("Finish signing in to \(flow.provider.signInService) for ")
                 + Text(flow.nickname).fontWeight(.semibold).foregroundStyle(.primary)
-                + Text(" in your browser. Stint will detect it automatically."))
+                + Text(flow.provider == .antigravity
+                    ? " in your browser, then paste the code it shows below."
+                    : " in your browser. Stint will detect it automatically."))
                 .font(.body)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -254,7 +256,7 @@ private struct WaitingStep: View {
                 .disabled(flow.link == nil)
             .padding(.bottom, 4)
 
-            if flow.provider == .claude {
+            if flow.provider.takesPastedCode {
                 PasteCodeBox(flow: flow)
             }
         }
@@ -267,10 +269,9 @@ private struct PasteCodeBox: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            (Text("Didn't return automatically? ").fontWeight(.semibold)
-                + Text("(Claude only)").foregroundStyle(.tertiary))
+            heading
                 .font(.body)
-            Text(flow.codeSent ? "Code sent. Waiting for Claude to confirm…" : "Paste the authorization code shown in the browser.")
+            Text(flow.codeSent ? "Code sent. Waiting for \(flow.provider.title) to confirm…" : hint)
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
             HStack {
@@ -290,6 +291,21 @@ private struct PasteCodeBox: View {
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
         .groupBox()
+    }
+
+    private var heading: Text {
+        if flow.provider == .antigravity {
+            return Text("Authorization code").fontWeight(.semibold)
+        }
+        return Text("Didn't return automatically? ").fontWeight(.semibold)
+            + Text("(Claude only)").foregroundStyle(.tertiary)
+    }
+
+    // agy reads one code and gives up after a minute.
+    private var hint: String {
+        flow.provider == .antigravity
+            ? "Paste the code Google shows after you sign in, within a minute."
+            : "Paste the authorization code shown in the browser."
     }
 }
 

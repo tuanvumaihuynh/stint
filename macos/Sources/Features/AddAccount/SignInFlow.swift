@@ -123,7 +123,7 @@ final class SignInFlow: Identifiable {
         }
     }
 
-    /// Sends the code pasted from the sign-in page; Claude Code only.
+    /// Sends the code pasted from the sign-in page, to Claude Code or agy.
     func submitCode() {
         let code = code.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !code.isEmpty, let session else { return }

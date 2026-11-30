@@ -109,8 +109,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             settingsWindow()?.addAccount()
         case .openStint:
             settingsWindow()?.show(.accounts)
-        case .settings:
-            settingsWindow()?.show(.general)
         }
     }
 

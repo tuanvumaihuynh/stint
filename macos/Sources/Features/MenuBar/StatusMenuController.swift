@@ -79,9 +79,6 @@ final class StatusMenuController: NSObject, NSMenuDelegate {
         commands.removeAll()
         for entry in menu.entries {
             statusMenu.addItem(item(for: entry))
-            if updates != nil, case .command(.settings, _, _) = entry {
-                statusMenu.addItem(updateItem(title: "Check for Updates…", image: nil))
-            }
             // An update a scheduled check found sits right under the header.
             if let version = updates?.available, case .header = entry {
                 statusMenu.addItem(.separator())

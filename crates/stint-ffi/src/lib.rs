@@ -436,7 +436,7 @@ fn nickname(name: &str) -> Result<String, StintError> {
     Ok(name.to_owned())
 }
 
-/// The menu title of a command, such as "Settings…".
+/// The menu title of a command, such as "Open Stint".
 #[uniffi::export]
 pub fn command_title(command: Command) -> String {
     command.title().to_owned()
@@ -616,7 +616,7 @@ mod tests {
         for scenario in mock_scenarios() {
             assert!(mock_menu(&scenario).is_some());
         }
-        assert_eq!(command_title(Command::Settings), "Settings…");
+        assert_eq!(command_title(Command::OpenStint), "Open Stint");
         assert_eq!(command_key(Command::Quit), "q");
     }
 }

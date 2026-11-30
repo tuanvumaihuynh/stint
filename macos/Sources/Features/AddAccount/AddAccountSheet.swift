@@ -117,15 +117,6 @@ private struct ProviderStep: View {
                 }
             }
             .groupBox()
-            if flow.provider == .antigravity {
-                Label(
-                    "Signs in through the Antigravity CLI (agy), which needs to be installed.",
-                    systemImage: "terminal"
-                )
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            }
         }
     }
 }

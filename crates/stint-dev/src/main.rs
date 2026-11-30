@@ -2,26 +2,19 @@
 //! `just add-account claude Personal`. A development tool; it is not shipped.
 //!
 //! Adding runs the provider's CLI sign-in in a private directory, with this terminal as
-//! its input and output, so its browser link and code prompt work as usual. Antigravity
-//! has no CLI sign-in Stint can isolate, so it signs in through the browser directly.
+//! its input and output, so its browser link and code prompt work as usual.
 //! `usage` prints an account's live quota windows, never its login.
 
-use std::process::{Command, ExitCode};
-use std::sync::atomic::AtomicBool;
-use std::time::Duration;
+use std::process::ExitCode;
 
 use anyhow::{Context as _, bail};
 use jiff::Timestamp;
 use stint_core::{NewAccount, ProviderId, QuotaStore, SqliteStore};
-use stint_providers::{
-    Accounts, CliProvider, Enrolled, SignIn, Vault, antigravity, new_credential_key,
-};
+use stint_providers::{Accounts, CliProvider, Enrolled, SignIn, Vault, new_credential_key};
 
 const USAGE: &str = "usage: stint-dev add-account <claude|codex|antigravity> <name>\n       \
     stint-dev remove-account <claude|codex|antigravity> <name>\n       \
     stint-dev usage <claude|codex|antigravity> <name>";
-// How long a browser sign-in may take.
-const SIGN_IN_LIMIT: Duration = Duration::from_mins(5);
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -62,10 +55,7 @@ fn add(provider: ProviderId, name: &str) -> anyhow::Result<()> {
         .any(|account| account.provider == provider && account.label == name);
     anyhow::ensure!(!taken, "a {provider} account named {name:?} already exists");
 
-    let enrolled = match CliProvider::of(provider) {
-        Some(cli) => sign_in_with_cli(cli, provider)?,
-        None => sign_in_in_browser()?,
-    };
+    let enrolled = sign_in_with_cli(CliProvider::of(provider), provider)?;
 
     let key = new_credential_key(provider);
     let vault = Vault::new();
@@ -107,23 +97,6 @@ fn sign_in_with_cli(cli: CliProvider, provider: ProviderId) -> anyhow::Result<En
         "the {provider} sign-in did not finish ({status})"
     );
     attempt.finish().context("read the new login")
-}
-
-fn sign_in_in_browser() -> anyhow::Result<Enrolled> {
-    let authorization = antigravity::Authorization::start()?;
-    println!("Signing in to Antigravity in your browser. Finish there, then come back.");
-    let opened = Command::new("/usr/bin/open")
-        .arg(authorization.url())
-        .status()
-        .is_ok_and(|status| status.success());
-    if !opened {
-        println!("Open this page to sign in:\n{}", authorization.url());
-    }
-    let code = authorization.wait(&AtomicBool::new(false), SIGN_IN_LIMIT)?;
-    let client = stint_providers::http_client()?;
-    runtime()?
-        .block_on(antigravity::enroll(&client, &authorization, &code))
-        .context("finish the Antigravity sign-in")
 }
 
 fn usage(provider: ProviderId, name: &str) -> anyhow::Result<()> {

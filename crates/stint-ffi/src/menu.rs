@@ -213,6 +213,7 @@ fn subtitle(account: &AccountQuota, offline: bool, now: Timestamp) -> String {
         ),
         Some(FetchError::RateLimited { .. }) => "Rate limited".to_owned(),
         Some(FetchError::NeedsSetup) => format!("Needs setup in {name}"),
+        Some(FetchError::CliMissing) => format!("{name} CLI not installed"),
     }
 }
 

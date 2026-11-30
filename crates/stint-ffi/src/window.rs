@@ -7,6 +7,7 @@ use crate::format;
 use crate::menu::{self, Entry, MenuData};
 use crate::pin::MenuBarStyle;
 use crate::quota::{AccountQuota, FetchError};
+use crate::signin;
 
 /// A provider an account can belong to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -207,6 +208,15 @@ fn issue(account: &AccountQuota, offline: bool, now: Timestamp) -> Option<Issue>
             Severity::Warning,
             false,
         )),
+        FetchError::CliMissing => Some(issue(
+            &format!("{name} CLI not installed"),
+            format!(
+                "{}, then refresh",
+                signin::install_hint(account.provider).to_lowercase()
+            ),
+            Severity::Error,
+            false,
+        )),
     }
 }
 
@@ -274,6 +284,21 @@ mod tests {
         assert_eq!(issue.title, "Session expired");
         assert!(issue.needs_sign_in);
         assert_eq!(issue.severity, Severity::Error);
+    }
+
+    #[test]
+    fn a_missing_cli_says_where_to_get_it() {
+        let mut accounts = mock::scenario("antigravity", now()).unwrap();
+        accounts.truncate(1);
+        accounts[0].error = Some(FetchError::CliMissing);
+        let row = &overview(&accounts, false, 5, now()).accounts[0];
+        let issue = row.issue.as_ref().unwrap();
+        assert_eq!(issue.title, "Antigravity CLI not installed");
+        assert_eq!(
+            issue.detail,
+            "install it from antigravity.google/docs/getting-started, then refresh"
+        );
+        assert!(!issue.needs_sign_in);
     }
 
     #[test]

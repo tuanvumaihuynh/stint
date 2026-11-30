@@ -15,6 +15,7 @@ use std::process::Command;
 
 use stint_core::ProviderId;
 
+use crate::antigravity;
 use crate::claude;
 use crate::codex;
 use crate::credential::Credential;
@@ -45,21 +46,21 @@ pub struct Enrolled {
     pub plan: Option<String>,
 }
 
-/// A provider whose own CLI signs accounts in. Antigravity accounts sign in through
-/// the browser instead; see [`crate::antigravity`].
+/// A provider whose own CLI signs accounts in: Claude Code, the Codex CLI, or agy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CliProvider {
     Claude,
     Codex,
+    Antigravity,
 }
 
 impl CliProvider {
-    /// The CLI that signs `provider`'s accounts in, if it has one.
-    pub fn of(provider: ProviderId) -> Option<Self> {
+    /// The CLI that signs `provider`'s accounts in.
+    pub fn of(provider: ProviderId) -> Self {
         match provider {
-            ProviderId::Claude => Some(Self::Claude),
-            ProviderId::Codex => Some(Self::Codex),
-            ProviderId::Antigravity => None,
+            ProviderId::Claude => Self::Claude,
+            ProviderId::Codex => Self::Codex,
+            ProviderId::Antigravity => Self::Antigravity,
         }
     }
 }
@@ -100,7 +101,7 @@ impl SignIn {
     }
 
     /// The CLI sign-in to run. The caller wires its input and output: the CLI opens the
-    /// browser, prints a link, and Claude Code also reads a pasted code from stdin.
+    /// browser, prints a link, and Claude Code and agy also read a pasted code from stdin.
     pub fn command(&self) -> Result<Command, ProviderError> {
         let mut command = match self.provider {
             CliProvider::Claude => {
@@ -125,6 +126,10 @@ impl SignIn {
                 }
                 command
             }
+            CliProvider::Antigravity => antigravity::sign_in_command(
+                &find_program(antigravity::PROGRAM)?,
+                Path::new(&self.home),
+            ),
         };
         command.current_dir(self.root.join("work"));
         Ok(command)
@@ -136,6 +141,7 @@ impl SignIn {
         match self.provider {
             CliProvider::Claude => claude::import(home, &self.claude_slot()),
             CliProvider::Codex => codex::import(home),
+            CliProvider::Antigravity => antigravity::import(home),
         }
     }
 
@@ -171,12 +177,12 @@ pub fn new_credential_key(provider: ProviderId) -> String {
     format!("{provider}-{}", random_name())
 }
 
-fn random_name() -> String {
+pub(crate) fn random_name() -> String {
     let random = RandomState::new().hash_one(jiff::Timestamp::now());
     format!("{random:016x}")
 }
 
-fn find_program(name: &'static str) -> Result<PathBuf, ProviderError> {
+pub(crate) fn find_program(name: &'static str) -> Result<PathBuf, ProviderError> {
     let home = std::env::home_dir();
     let path = std::env::var_os("PATH").unwrap_or_default();
     let fallbacks = INSTALL_DIRS.iter().filter_map(|dir| {
@@ -242,13 +248,20 @@ mod tests {
     }
 
     #[test]
-    fn only_claude_and_codex_sign_in_through_a_cli() {
+    fn every_provider_signs_in_through_its_cli() {
+        assert_eq!(CliProvider::of(ProviderId::Claude), CliProvider::Claude);
+        assert_eq!(CliProvider::of(ProviderId::Codex), CliProvider::Codex);
         assert_eq!(
-            CliProvider::of(ProviderId::Claude),
-            Some(CliProvider::Claude)
+            CliProvider::of(ProviderId::Antigravity),
+            CliProvider::Antigravity
         );
-        assert_eq!(CliProvider::of(ProviderId::Codex), Some(CliProvider::Codex));
-        assert_eq!(CliProvider::of(ProviderId::Antigravity), None);
+    }
+
+    #[test]
+    fn antigravity_missing_login_is_auth_missing() {
+        let data = tempfile::TempDir::new().unwrap();
+        let attempt = SignIn::start(CliProvider::Antigravity, data.path()).unwrap();
+        assert!(matches!(attempt.finish(), Err(ProviderError::AuthMissing)));
     }
 
     #[test]
@@ -271,7 +284,11 @@ mod tests {
     fn commands_isolate_the_config_home() {
         // Only meaningful where the CLIs are installed.
         let data = tempfile::TempDir::new().unwrap();
-        for provider in [CliProvider::Claude, CliProvider::Codex] {
+        for provider in [
+            CliProvider::Claude,
+            CliProvider::Codex,
+            CliProvider::Antigravity,
+        ] {
             let attempt = SignIn::start(provider, data.path()).unwrap();
             let Ok(command) = attempt.command() else {
                 continue;
@@ -280,6 +297,7 @@ mod tests {
             let (var, removed) = match provider {
                 CliProvider::Claude => ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN"),
                 CliProvider::Codex => ("CODEX_HOME", "OPENAI_API_KEY"),
+                CliProvider::Antigravity => ("HOME", "GEMINI_API_KEY"),
             };
             assert_eq!(sets(&command, var), Some(home));
             assert!(removes(&command, removed));

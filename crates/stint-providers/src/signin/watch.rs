@@ -1,6 +1,6 @@
 //! Runs a sign-in in the background with its input and output piped, for the window:
-//! it reports the sign-in link and Claude Code's code prompt, forwards a pasted code,
-//! and can be cancelled.
+//! it reports the sign-in link and the CLI's code prompt, forwards a pasted code, and
+//! can be cancelled.
 
 use std::io::{Read, Write as _};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -19,7 +19,8 @@ const POLL: Duration = Duration::from_millis(100);
 const DRAIN: Duration = Duration::from_secs(1);
 // Keeps the scanned output bounded however much the CLI prints.
 const MAX_SCANNED: usize = 64 * 1024;
-const CODE_PROMPT: &str = "Paste code";
+// Claude Code's and agy's prompts for a code pasted from the sign-in page.
+const CODE_PROMPTS: [&str; 2] = ["Paste code", "paste the authorization code"];
 
 /// What a running sign-in reports, in order: maybe a link, maybe a code prompt, then
 /// exactly one [`SignInEvent::Finished`].
@@ -27,7 +28,7 @@ const CODE_PROMPT: &str = "Paste code";
 pub enum SignInEvent {
     /// The sign-in page, to offer opening it again.
     Link(String),
-    /// Claude Code takes a code pasted from the sign-in page.
+    /// The CLI takes a code pasted from the sign-in page.
     CodePrompt,
     /// The new login, or why there is none.
     Finished(Result<Enrolled, ProviderError>),
@@ -103,7 +104,7 @@ impl SignIn {
 }
 
 impl Watched {
-    /// Sends a code pasted from the sign-in page to Claude Code.
+    /// Sends a code pasted from the sign-in page to the CLI.
     pub fn submit_code(&self, code: &str) -> Result<(), ProviderError> {
         let mut stdin = self.stdin.lock().unwrap_or_else(PoisonError::into_inner);
         let stdin = stdin
@@ -202,7 +203,7 @@ impl Scanner {
                 self.seen[start..start + length].to_owned(),
             ));
         }
-        if !self.prompt_found && self.seen.contains(CODE_PROMPT) {
+        if !self.prompt_found && CODE_PROMPTS.iter().any(|prompt| self.seen.contains(prompt)) {
             self.prompt_found = true;
             events.push(SignInEvent::CodePrompt);
         }
@@ -331,6 +332,24 @@ mod tests {
             ["prompt", "error the sign-in was cancelled"]
         );
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn scanner_finds_agys_link_and_prompt_under_a_terminal() {
+        let mut scanner = Scanner::default();
+        let events = scanner.feed(
+            "Authentication required. Please visit the URL to log in:\r\n  \
+             https://accounts.google.com/o/oauth2/auth?x=1\r\n\r\n\
+             Waiting for authentication (timeout 60s)...\r\n\
+             Or, paste the authorization code here and press Enter:\r\n",
+        );
+        assert_eq!(
+            names(&events),
+            [
+                "link https://accounts.google.com/o/oauth2/auth?x=1",
+                "prompt"
+            ]
+        );
     }
 
     #[test]

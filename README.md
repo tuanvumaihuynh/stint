@@ -52,9 +52,9 @@ The Stint icon appears in the menu bar. Click it to open the menu, or choose **O
 How accounts sign in:
 
 - **Claude and Codex:** Stint runs the provider's own sign-in (`claude auth login` or `codex login`) in a private directory, so your normal CLI login is untouched. The CLI must be installed.
-- **Antigravity:** Stint opens Google's sign-in page in your browser and receives the answer on `localhost:51121`.
+- **Antigravity:** Stint runs the [Antigravity CLI](https://antigravity.google/docs/getting-started/) (`agy`) with a private home directory. Sign in to Google in your browser, then paste the code it shows into Stint within a minute. `agy` must be installed.
 
-Stint then saves the login to your Keychain and renews it as it expires.
+Stint then saves the login to your Keychain. It renews Claude and Codex logins as they expire; for Antigravity, it reads quota by running `agy -p /usage` with the saved login in a private home, and `agy` renews the login itself.
 
 Debug builds can also add accounts from the terminal, and print an account's live quota:
 
@@ -98,7 +98,7 @@ The landing page at [stint.vumht.dev](https://stint.vumht.dev) is a static page 
 Workspace crates live under `crates/`:
 
 - `crates/stint-core`: Domain types, SQLite WAL storage, and pace calculations.
-- `crates/stint-providers`: Account sign-in (through the provider CLIs, or the browser for Antigravity), Keychain logins with renewal, and quota clients for Claude, Codex, and Antigravity.
+- `crates/stint-providers`: Account sign-in through the provider CLIs, Keychain logins with renewal, and quota clients for Claude, Codex, and Antigravity (read through `agy`).
 - `crates/stint-ffi`: The core as the macOS app sees it, exported to Swift with UniFFI.
 - `crates/stint-dev`: The `add-account`, `remove-account`, and `usage` development commands.
 

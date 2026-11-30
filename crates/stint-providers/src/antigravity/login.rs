@@ -1,3 +1,4 @@
+use std::fmt;
 use std::fs;
 use std::io::{self, Write as _};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -17,11 +18,20 @@ pub(super) fn token_file(home: &Path) -> PathBuf {
 
 /// A login as agy saved it. The document is kept whole, so fields Stint does not read
 /// reach agy again unchanged.
-#[derive(Debug)]
 pub(super) struct Document {
     pub(super) value: Value,
     pub(super) email: Option<String>,
     pub(super) plan: Option<String>,
+}
+
+// The document holds the tokens, which never reach logs.
+impl fmt::Debug for Document {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Document")
+            .field("email", &self.email)
+            .field("plan", &self.plan)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -115,6 +125,12 @@ mod tests {
                 Err(ProviderError::AuthMissing)
             ));
         }
+    }
+
+    #[test]
+    fn debug_hides_tokens() {
+        let document = Document::read(json!({"token": {"refresh_token": "SECRET"}})).unwrap();
+        assert!(!format!("{document:?}").contains("SECRET"));
     }
 
     #[test]

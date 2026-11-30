@@ -37,6 +37,9 @@ const USAGE: [&str; 4] = ["-p", "/usage", "--output-format", "json"];
 const SCRIPT: &str = "/usr/bin/script";
 // agy takes about four seconds; a longer wait means it is stuck.
 const RUN_LIMIT: Duration = Duration::from_secs(90);
+// A run's home older than this was left by a read that never cleaned up, such as one cut
+// short by a crash. It still holds a login, so it is removed.
+const STALE_RUN: Duration = Duration::from_mins(10);
 
 /// What a quota read found.
 pub(crate) struct Read {
@@ -79,6 +82,7 @@ async fn read(
     // Logins saved before Stint signed in through agy cannot be handed to it.
     let saved = login.agy.as_ref().ok_or(ProviderError::SignInExpired)?;
     let saved = login::Document::read(saved.clone())?;
+    remove_stale_runs(runs);
     let run = Run::create(runs)?;
     let file = login::token_file(&run.home);
     login::write(&file, &saved.value)?;
@@ -115,6 +119,22 @@ fn isolated(program: impl AsRef<OsStr>, home: &Path) -> Command {
         command.env_remove(name);
     }
     command
+}
+
+// Runs end within `RUN_LIMIT`, so one past `STALE_RUN` belongs to no live read.
+fn remove_stale_runs(runs: &Path) {
+    let Ok(entries) = fs::read_dir(runs) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let stale = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|modified| modified.elapsed().is_ok_and(|age| age > STALE_RUN));
+        if stale && let Err(err) = fs::remove_dir_all(entry.path()) {
+            eprintln!("stint: remove {}: {err}", entry.path().display());
+        }
+    }
 }
 
 /// A private home and working directory for one quota read, removed when dropped.
@@ -227,6 +247,19 @@ mod tests {
         assert_eq!(renewed["token"]["access_token"], "new-access");
         // The run's home is gone.
         assert_eq!(fs::read_dir(&runs).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn stale_runs_are_removed_and_fresh_ones_kept() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (stale, fresh) = (dir.path().join("stale"), dir.path().join("fresh"));
+        fs::create_dir_all(stale.join("home")).unwrap();
+        fs::create_dir_all(&fresh).unwrap();
+        let old = std::time::SystemTime::now() - STALE_RUN - Duration::from_secs(60);
+        fs::File::open(&stale).unwrap().set_modified(old).unwrap();
+        remove_stale_runs(dir.path());
+        assert!(!stale.exists());
+        assert!(fresh.exists());
     }
 
     #[test]

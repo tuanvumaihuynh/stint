@@ -4,6 +4,10 @@ use stint_core::{Percentage, QuotaWindow, WindowKind};
 
 use crate::error::ProviderError;
 
+// agy's error when it has no usable login: "authentication failed or timed out", or
+// "authentication required" without a terminal.
+const SIGNED_OUT: &str = "authentication";
+
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct Reply {
@@ -58,7 +62,7 @@ pub(super) fn read(stdout: &[u8], code: Option<i32>) -> Result<Vec<QuotaWindow>,
         let signed_out = reply
             .as_ref()
             .and_then(|reply| reply.error.as_deref())
-            .is_some_and(|error| error.to_ascii_lowercase().contains("auth"));
+            .is_some_and(|error| error.to_ascii_lowercase().contains(SIGNED_OUT));
         return Err(if signed_out {
             ProviderError::SignInExpired
         } else {
@@ -71,6 +75,11 @@ pub(super) fn read(stdout: &[u8], code: Option<i32>) -> Result<Vec<QuotaWindow>,
     let groups = reply
         .and_then(|reply| reply.command)
         .map_or_else(Vec::new, |command| command.data.groups);
+    if groups.is_empty() {
+        return Err(ProviderError::CliFailed(
+            "no quota in agy's answer".to_owned(),
+        ));
+    }
 
     let mut windows: Vec<QuotaWindow> = Vec::new();
     for group in &groups {
@@ -193,6 +202,19 @@ mod tests {
         ));
         // A success exit without a successful answer is still a failure.
         assert!(read(b"", Some(0)).is_err());
+        let author = br#"{"status":"ERROR","error":"unknown author"}"#;
+        assert!(matches!(
+            read(author, Some(1)),
+            Err(ProviderError::CliFailed(_))
+        ));
+    }
+
+    #[test]
+    fn an_answer_without_quota_is_a_failure() {
+        assert!(matches!(
+            read(&wrap("[]"), Some(0)),
+            Err(ProviderError::CliFailed(_))
+        ));
     }
 
     #[test]

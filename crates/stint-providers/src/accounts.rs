@@ -50,8 +50,8 @@ impl Accounts {
         if let Credential::Antigravity(login) = &credential {
             let read = antigravity::usage(login, &self.runs_dir).await?;
             if let Some(renewed) = read.renewed {
-                // agy renews from the refresh token again next time, so a failed save
-                // loses nothing.
+                // agy keeps the refresh token when it renews (checked on agy 1.5.20), so
+                // the saved login still renews next time and a failed save loses nothing.
                 if let Err(err) = self.save(key, &Credential::Antigravity(renewed)) {
                     eprintln!("stint: save renewed login {key}: {err}");
                 }

@@ -89,6 +89,13 @@
                         try? core.setShownInMenu(side.id, false)
                     }
                 },
+                // Last: it reorders the shared default accounts.
+                Shot(name: "accounts-reordered", scenario: "default", pane: .accounts) { _, core in
+                    try? core.moveProvider(.codex, to: 0)
+                    if let last = core.overview.accounts.last(where: { $0.provider == .codex }) {
+                        try? core.moveAccount(last.id, to: 0)
+                    }
+                },
             ]
         }
 

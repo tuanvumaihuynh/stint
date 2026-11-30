@@ -1,6 +1,8 @@
 use jiff::Timestamp;
 use std::collections::HashMap;
-use stint_core::{AccountId, ProviderId, QuotaSnapshot, QuotaStore, QuotaWindow, SqliteStore};
+use stint_core::{
+    AccountId, ProviderId, QuotaSnapshot, QuotaStore, QuotaWindow, SqliteStore, StoreError,
+};
 use stint_providers::{Accounts, ProviderError};
 
 use crate::mock;
@@ -46,7 +48,10 @@ pub(crate) enum Source {
 
 /// Every tracked account and whether a refresh is running.
 pub(crate) struct QuotaState {
+    /// In the saved order: grouped by provider in `providers` order.
     pub(crate) accounts: Vec<AccountQuota>,
+    /// Every provider in the saved order, including those without accounts.
+    pub(crate) providers: Vec<ProviderId>,
     pub(crate) refreshing: bool,
     source: Source,
     // Why each account's last refresh failed; cleared by its next success.
@@ -71,9 +76,11 @@ impl QuotaState {
     pub(crate) fn new(source: Source) -> Self {
         let errors = HashMap::new();
         let accounts = load(&source, &errors, Timestamp::now());
+        let providers = provider_order(&source);
         let refreshing = false;
         Self {
             accounts,
+            providers,
             refreshing,
             source,
             errors,
@@ -104,6 +111,59 @@ impl QuotaState {
         // Forget failures of removed accounts.
         self.errors.retain(|id, _| ids.contains(id));
         self.accounts = stored(store, &self.errors);
+        self.providers = provider_order(&self.source);
+    }
+
+    /// Moves `provider` to place `to` in the provider order, and saves the order.
+    pub(crate) fn move_provider(
+        &mut self,
+        provider: ProviderId,
+        to: usize,
+    ) -> Result<(), StoreError> {
+        let mut order = self.providers.clone();
+        order.retain(|p| *p != provider);
+        order.insert(to.min(order.len()), provider);
+        if let Source::Store(store) = &mut self.source {
+            store.set_provider_order(&order)?;
+        }
+        self.providers = order;
+        let providers = &self.providers;
+        self.accounts
+            .sort_by_key(|account| providers.iter().position(|p| *p == account.provider));
+        Ok(())
+    }
+
+    /// Moves account `id` to place `to` among its provider's accounts, and saves the order.
+    pub(crate) fn move_account(&mut self, id: AccountId, to: usize) -> Result<(), StoreError> {
+        let mut accounts = self.accounts.clone();
+        let from = accounts
+            .iter()
+            .position(|a| a.id == id)
+            .ok_or(StoreError::AccountNotFound(id))?;
+        let account = accounts.remove(from);
+        let provider = account.provider;
+        let siblings: Vec<usize> = accounts
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.provider == provider)
+            .map(|(at, _)| at)
+            .collect();
+        let at = match (siblings.get(to), siblings.last()) {
+            (Some(&at), _) => at,
+            (None, Some(&last)) => last + 1,
+            (None, None) => from,
+        };
+        accounts.insert(at, account);
+        if let Source::Store(store) = &mut self.source {
+            let ids: Vec<AccountId> = accounts
+                .iter()
+                .filter(|a| a.provider == provider)
+                .map(|a| a.id)
+                .collect();
+            store.set_account_order(&ids)?;
+        }
+        self.accounts = accounts;
+        Ok(())
     }
 
     /// Marks a refresh as running and says what it has to fetch. A refresh already
@@ -212,6 +272,17 @@ fn load(
     }
 }
 
+/// The saved provider order; made-up accounts use the default one.
+fn provider_order(source: &Source) -> Vec<ProviderId> {
+    let Source::Store(store) = source else {
+        return ProviderId::ALL.to_vec();
+    };
+    store.provider_order().unwrap_or_else(|err| {
+        eprintln!("stint: read the provider order: {err}");
+        ProviderId::ALL.to_vec()
+    })
+}
+
 /// The stored accounts with their last snapshots and refresh failures.
 fn stored(store: &SqliteStore, errors: &HashMap<AccountId, FetchError>) -> Vec<AccountQuota> {
     let accounts = match store.accounts() {
@@ -248,6 +319,65 @@ mod tests {
     use jiff::SignedDuration;
 
     use super::*;
+
+    fn ids(state: &QuotaState) -> Vec<i64> {
+        state.accounts.iter().map(|a| a.id.get()).collect()
+    }
+
+    #[test]
+    fn made_up_accounts_move_within_their_provider() {
+        let mut state = QuotaState::new(Source::Mock("default".into()));
+        // Claude 1-3, Codex 4-6, Antigravity 7.
+        assert_eq!(ids(&state), [1, 2, 3, 4, 5, 6, 7]);
+        state.move_account(AccountId::new(1), 2).unwrap();
+        assert_eq!(ids(&state), [2, 3, 1, 4, 5, 6, 7]);
+        state.move_account(AccountId::new(6), 0).unwrap();
+        assert_eq!(ids(&state), [2, 3, 1, 6, 4, 5, 7]);
+        // Past the end is the end.
+        state.move_account(AccountId::new(2), 9).unwrap();
+        assert_eq!(ids(&state), [3, 1, 2, 6, 4, 5, 7]);
+        assert!(matches!(
+            state.move_account(AccountId::new(99), 0),
+            Err(StoreError::AccountNotFound(_))
+        ));
+    }
+
+    #[test]
+    fn made_up_providers_move_with_their_accounts() {
+        let mut state = QuotaState::new(Source::Mock("default".into()));
+        state.move_provider(ProviderId::Antigravity, 0).unwrap();
+        assert_eq!(
+            state.providers,
+            [
+                ProviderId::Antigravity,
+                ProviderId::Claude,
+                ProviderId::Codex
+            ]
+        );
+        assert_eq!(ids(&state), [7, 1, 2, 3, 4, 5, 6]);
+        state.move_provider(ProviderId::Antigravity, 9).unwrap();
+        assert_eq!(ids(&state), [1, 2, 3, 4, 5, 6, 7]);
+    }
+
+    #[test]
+    fn stored_order_survives_a_reload() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        for (provider, label) in [(ProviderId::Claude, "a"), (ProviderId::Codex, "b")] {
+            let account = stint_core::NewAccount {
+                provider,
+                label: label.into(),
+                email: None,
+                plan: None,
+                credential_key: label.into(),
+            };
+            store.insert_account(&account, Timestamp::now()).unwrap();
+        }
+        let mut state = QuotaState::new(Source::Store(store));
+        state.move_provider(ProviderId::Codex, 0).unwrap();
+        state.reload();
+        assert_eq!(state.providers[0], ProviderId::Codex);
+        assert_eq!(ids(&state), [2, 1]);
+    }
 
     #[test]
     fn provider_errors_map_to_menu_states() {

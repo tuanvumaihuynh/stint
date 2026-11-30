@@ -56,6 +56,16 @@ final class CoreClient {
         try stint.setMenuBarStyle(style: style)
     }
 
+    /// Moves a provider to place `to` among every provider in `overview.providers`.
+    func moveProvider(_ provider: Provider, to: UInt32) throws {
+        try stint.moveProvider(provider: provider, to: to)
+    }
+
+    /// Moves an account to place `to` among its provider's accounts.
+    func moveAccount(_ id: Int64, to: UInt32) throws {
+        try stint.moveAccount(id: id, to: to)
+    }
+
     func remove(_ id: Int64) throws {
         try stint.removeAccount(id: id)
     }

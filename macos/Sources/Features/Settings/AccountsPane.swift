@@ -1,11 +1,14 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
-/// Every account, grouped by provider, with what each one last reported.
+/// Every account, grouped by provider, with what each one last reported. Dragging a
+/// provider's header or an account row changes the order the menu shows too.
 struct AccountsPane: View {
     let core: CoreClient
     @Bindable var model: SettingsModel
     @State private var renaming: AccountRow?
     @State private var error: String?
+    @State private var draggedProvider: Provider?
 
     var body: some View {
         let overview = core.overview
@@ -14,10 +17,10 @@ struct AccountsPane: View {
                 EmptyAccounts(add: addAccount)
             } else {
                 Form {
-                    ForEach(Provider.all, id: \.self) { provider in
+                    ForEach(overview.providers, id: \.self) { provider in
                         let rows = overview.accounts.filter { $0.provider == provider }
                         if !rows.isEmpty {
-                            Section(provider.title) {
+                            Section {
                                 ForEach(rows, id: \.id) { account in
                                     AccountRowView(
                                         account: account,
@@ -26,13 +29,19 @@ struct AccountsPane: View {
                                         remove: { model.removing = account }
                                     )
                                 }
+                                .onMove { from, to in move(rows, from: from, to: to) }
+                            } header: {
+                                providerHeader(provider)
                             }
                         }
                     }
                     Section {} footer: {
-                        Text(overview.footer)
-                            .font(.subheadline)
-                            .foregroundStyle(.tertiary)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(overview.footer)
+                            Text("Drag providers or accounts to reorder them in the menu.")
+                        }
+                        .font(.subheadline)
+                        .foregroundStyle(.tertiary)
                     }
                 }
                 .formStyle(.grouped)
@@ -69,6 +78,33 @@ struct AccountsPane: View {
         }
     }
 
+    /// A provider's name, which drags the whole provider to another place.
+    private func providerHeader(_ provider: Provider) -> some View {
+        Text(provider.title)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .onDrag {
+                draggedProvider = provider
+                return NSItemProvider(object: provider.title as NSString)
+            }
+            .onDrop(
+                of: [.plainText],
+                delegate: ProviderDrop(target: provider, dragged: $draggedProvider) { dragged, target in
+                    guard let to = core.overview.providers.firstIndex(of: target) else { return }
+                    run { try core.moveProvider(dragged, to: UInt32(to)) }
+                }
+            )
+    }
+
+    /// Moves the account at `from` in `rows` so it lands before the row at `to`, as
+    /// `onMove` reports it.
+    private func move(_ rows: [AccountRow], from: IndexSet, to: Int) {
+        guard let source = from.first else { return }
+        let landing = to > source ? to - 1 : to
+        guard landing != source else { return }
+        run { try core.moveAccount(rows[source].id, to: UInt32(landing)) }
+    }
+
     private func addAccount() {
         model.signIn = SignInFlow(core: core)
     }
@@ -97,6 +133,32 @@ struct AccountsPane: View {
 
     private func shown<Value>(_ value: Binding<Value?>) -> Binding<Bool> {
         Binding { value.wrappedValue != nil } set: { if !$0 { value.wrappedValue = nil } }
+    }
+}
+
+/// Moves the dragged provider into the target's place as soon as it is dragged over it,
+/// so the sections make room while the drag goes on.
+private struct ProviderDrop: DropDelegate {
+    let target: Provider
+    @Binding var dragged: Provider?
+    let move: (Provider, Provider) -> Void
+
+    func validateDrop(info: DropInfo) -> Bool {
+        dragged != nil
+    }
+
+    func dropEntered(info: DropInfo) {
+        guard let dragged, dragged != target else { return }
+        move(dragged, target)
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        DropProposal(operation: .move)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        dragged = nil
+        return true
     }
 }
 

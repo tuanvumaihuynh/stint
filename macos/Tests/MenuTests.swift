@@ -28,8 +28,28 @@ final class MenuTests: XCTestCase {
         XCTAssertEqual(pinned, ["Personal"])
     }
 
+    func testReorderingMovesTheMenuAndThePin() throws {
+        let stint = try Stint(mock: "default", listener: QuietListener())
+        try stint.moveProvider(provider: .codex, to: 0)
+        let codex = stint.overview().accounts.filter { $0.provider == .codex }.map(\.id)
+        try stint.moveAccount(id: codex[2], to: 0)
+
+        let overview = stint.overview()
+        XCTAssertEqual(overview.providers, [.codex, .claude, .antigravity])
+        XCTAssertEqual(overview.pinnedAccount, codex[2])
+        let inMenu = stint.menu().entries.compactMap { entry -> Int64? in
+            if case let .account(id, _, _, _, _) = entry { return id }
+            return nil
+        }
+        XCTAssertEqual(inMenu, overview.accounts.map(\.id))
+    }
+
     func testCommandsHaveTitlesAndKeys() {
         XCTAssertEqual(commandTitle(command: .openStint), "Open Stint")
         XCTAssertEqual(commandKey(command: .quit), "q")
     }
+}
+
+private final class QuietListener: Listener, @unchecked Sendable {
+    func changed() {}
 }

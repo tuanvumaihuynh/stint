@@ -191,6 +191,7 @@ impl Stint {
         let menu_bar = *self.menu_bar();
         let mut overview = window::overview(
             &state.accounts,
+            &state.providers,
             state.refreshing,
             self.refresh_minutes.load(Ordering::SeqCst),
             Timestamp::now(),
@@ -270,6 +271,32 @@ impl Stint {
             |store, id| store.set_shown_in_menu(id, shown),
             |account| account.shown_in_menu = shown,
         )
+    }
+
+    /// Moves a provider's accounts to place `to` among the providers, and remembers it.
+    /// `to` counts every provider, as [`Overview::providers`] lists them.
+    pub fn move_provider(&self, provider: Provider, to: u32) -> Result<(), StintError> {
+        let to = usize::try_from(to).unwrap_or(usize::MAX);
+        self.state()
+            .move_provider(provider.into(), to)
+            .map_err(|err| signin::store_failure(&err))?;
+        self.listener.changed();
+        Ok(())
+    }
+
+    /// Moves an account to place `to` among its provider's accounts, and remembers it.
+    pub fn move_account(&self, id: i64, to: u32) -> Result<(), StintError> {
+        let to = usize::try_from(to).unwrap_or(usize::MAX);
+        self.state()
+            .move_account(AccountId::new(id), to)
+            .map_err(|err| match err {
+                StoreError::AccountNotFound(_) => {
+                    StintError::Message("That account was removed.".to_owned())
+                }
+                err => signin::store_failure(&err),
+            })?;
+        self.listener.changed();
+        Ok(())
     }
 
     /// Stops tracking an account and deletes its saved login.
@@ -582,6 +609,41 @@ mod tests {
         stint.remove_account(accounts[3].id).unwrap();
         assert_eq!(stint.overview().pinned_account, Some(accounts[0].id));
         assert_eq!(stint.menu().status_text.as_deref(), Some("77%"));
+    }
+
+    #[test]
+    fn menu_window_and_pin_follow_a_move() {
+        let counter = Arc::new(Counter::default());
+        let stint = Stint::new(Some("default".into()), counter).unwrap();
+        stint.move_provider(Provider::Codex, 0).unwrap();
+        let codex: Vec<i64> = stint
+            .overview()
+            .accounts
+            .iter()
+            .filter(|row| row.provider == Provider::Codex)
+            .map(|row| row.id)
+            .collect();
+        stint.move_account(codex[2], 0).unwrap();
+
+        let overview = stint.overview();
+        assert_eq!(overview.providers[0], Provider::Codex);
+        assert_eq!(overview.accounts[0].id, codex[2]);
+        assert_eq!(overview.pinned_account, Some(codex[2]));
+        let in_menu: Vec<i64> = stint
+            .menu()
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Account { id, .. } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        let in_window: Vec<i64> = overview.accounts.iter().map(|row| row.id).collect();
+        assert_eq!(in_menu, in_window);
+        assert!(matches!(
+            stint.move_account(99, 0),
+            Err(StintError::Message(_))
+        ));
     }
 
     #[test]

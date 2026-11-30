@@ -73,8 +73,10 @@ pub struct AccountRow {
 /// Everything the window draws.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct Overview {
-    /// In provider order, as the menu lists them.
+    /// In the saved order, grouped by provider, as the menu lists them.
     pub accounts: Vec<AccountRow>,
+    /// Every provider in the saved order, including those without accounts.
+    pub providers: Vec<Provider>,
     /// "5 accounts · 1 needs attention", under the app name in the sidebar.
     pub summary: String,
     /// "Last refreshed 2m ago · Auto-refresh every 5 min".
@@ -94,6 +96,7 @@ pub(crate) const DEFAULT_REFRESH_MINUTES: u32 = 5;
 
 pub(crate) fn overview(
     accounts: &[AccountQuota],
+    providers: &[ProviderId],
     refreshing: bool,
     refresh_minutes: u32,
     now: Timestamp,
@@ -108,17 +111,12 @@ pub(crate) fn overview(
         Entry::Header { status, .. } => status,
         _ => String::new(),
     };
-    let mut rows: Vec<AccountRow> = accounts
-        .iter()
-        .map(|account| row(account, offline, now))
-        .collect();
-    rows.sort_by_key(|row| {
-        menu::PROVIDERS
-            .iter()
-            .position(|p| Provider::from(*p) == row.provider)
-    });
     Overview {
-        accounts: rows,
+        accounts: accounts
+            .iter()
+            .map(|account| row(account, offline, now))
+            .collect(),
+        providers: providers.iter().copied().map(Provider::from).collect(),
         summary,
         footer: footer(accounts, refreshing, refresh_minutes, now),
         updated: accounts
@@ -246,21 +244,22 @@ mod tests {
     }
 
     #[test]
-    fn rows_follow_provider_order_and_carry_issues() {
-        let accounts = mock::scenario("default", now()).unwrap();
-        let overview = overview(&accounts, false, 5, now());
-        assert_eq!(overview.accounts.len(), accounts.len());
-        let positions: Vec<usize> = overview
-            .accounts
-            .iter()
-            .map(|row| {
-                menu::PROVIDERS
-                    .iter()
-                    .position(|p| Provider::from(*p) == row.provider)
-                    .unwrap()
-            })
-            .collect();
-        assert!(positions.is_sorted());
+    fn rows_keep_the_saved_order() {
+        let mut accounts = mock::scenario("default", now()).unwrap();
+        accounts.rotate_left(3);
+        let providers = [
+            ProviderId::Codex,
+            ProviderId::Claude,
+            ProviderId::Antigravity,
+        ];
+        let overview = overview(&accounts, &providers, false, 5, now());
+        let ids: Vec<i64> = overview.accounts.iter().map(|row| row.id).collect();
+        let expected: Vec<i64> = accounts.iter().map(|a| a.id.get()).collect();
+        assert_eq!(ids, expected);
+        assert_eq!(
+            overview.providers,
+            [Provider::Codex, Provider::Claude, Provider::Antigravity]
+        );
         assert!(overview.footer.ends_with("Auto-refresh every 5 min"));
     }
 
@@ -269,7 +268,7 @@ mod tests {
         let mut accounts = mock::scenario("default", now()).unwrap();
         accounts.truncate(1);
         accounts[0].error = Some(FetchError::SessionExpired);
-        let row = &overview(&accounts, false, 5, now()).accounts[0];
+        let row = &overview(&accounts, &ProviderId::ALL, false, 5, now()).accounts[0];
         let issue = row.issue.as_ref().unwrap();
         assert_eq!(issue.title, "Session expired");
         assert!(issue.needs_sign_in);

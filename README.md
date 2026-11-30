@@ -37,15 +37,7 @@ Release builds are ad-hoc signed and are not notarized with an Apple Developer I
 
 Later in-app updates downloaded through Sparkle are verified with EdDSA and install without repeating this step.
 
-## Build from source
-
-Requirements: macOS, Xcode, [rustup](https://rustup.rs) (the pinned toolchain installs on first build), and [just](https://github.com/casey/just).
-
-Start the app:
-
-```sh
-just app
-```
+## Using Stint
 
 The Stint icon appears in the menu bar. Click it to open the menu, or choose **Open Stint** for the window, where you add, sign in again, rename, and remove accounts. Stint shows in the Dock only while the window is open. It refreshes every account when it starts and every five minutes.
 
@@ -56,51 +48,69 @@ How accounts sign in:
 
 Stint then saves the login to your Keychain. It renews Claude and Codex logins as they expire; for Antigravity, it reads quota by running `agy -p /usage` with the saved login in a private home, and `agy` renews the login itself.
 
-Debug builds can also add accounts from the terminal, and print an account's live quota:
+Usage history is stored in `~/Library/Application Support/Stint/stint.db`.
+
+## Build from source
+
+Requirements: macOS, Xcode, [rustup](https://rustup.rs) (the pinned toolchain installs on first build), and [just](https://github.com/casey/just).
 
 ```sh
-just add-account claude Personal
-just add-account antigravity Personal
-just usage antigravity Personal
-just remove-account claude Personal
+just app
 ```
 
-To see the app with made-up accounts, pass a mock scenario: `default`, `refreshing`, `single`, `busy`, `offline`, `empty`, or `antigravity`.
+## Development
+
+Run `just --list` for every task. The ones you will use most:
+
+| Command | What it does |
+| --- | --- |
+| `just check` | Formatting, clippy, and Rust unit tests. Run it before opening a pull request. |
+| `just app-test` | The macOS app's unit tests. |
+| `just app-snapshot` | Photographs the menu and the window in every mock scenario, light and dark, into `target/snapshots/`. |
+| `just vuln` | Audits dependencies against the RustSec advisory database. |
+| `just web` | Serves the landing page locally. |
+
+### Mock accounts and throwaway data
+
+Pass a mock scenario to see the app with made-up accounts: `default`, `refreshing`, `single`, `busy`, `offline`, `empty`, or `antigravity`.
 
 ```sh
 just app default
 ```
 
-Usage history is stored in `~/Library/Application Support/Stint/stint.db`. To try Stint against a throwaway database, set `STINT_DATA_DIR`:
+Set `STINT_DATA_DIR` to run against a throwaway database instead of your real one:
 
 ```sh
 STINT_DATA_DIR=/tmp/stint-try just app
 ```
 
-## Development
+### Accounts from the terminal
 
-List available tasks with `just --list`, and run formatting, clippy, and unit tests before opening a pull request:
+Debug builds can add and remove accounts, and print an account's live quota:
 
 ```sh
-just check
+just add-account claude Personal
+just usage claude Personal
+just remove-account claude Personal
 ```
 
-On macOS, `just app-test` runs the app's unit tests, and `just app-snapshot` photographs the menu and the window in every mock scenario, in light and dark mode, into `target/snapshots/`.
+### Releases
 
-`just release 0.1.0` builds what ships: one universal app for Apple silicon and Intel Macs, ad-hoc signed, as `Stint-0.1.0.zip` and `Stint-0.1.0.dmg` in `target/dist/`. The build number is the branch's commit count. `just smoke-test 0.1.0` then launches the app from the disk image against a database from an older release and checks that it opens and migrates. Set `STINT_SMOKE_INTEL=1` to also run the Intel slice under Rosetta; macOS shows a notice about Intel apps afterwards.
+```sh
+just release 0.1.0     # universal, ad-hoc signed Stint-0.1.0.zip and .dmg in target/dist/
+just smoke-test 0.1.0  # open the disk image against an older database and check it migrates
+just appcast 0.1.0     # sign the zip and write target/dist/appcast.xml
+```
 
-Release builds update themselves with [Sparkle](https://sparkle-project.org). They read the appcast attached to the latest GitHub release, and install only archives signed with the EdDSA private key whose public half is in `macos/sparkle-public-key.txt`. Debug builds never update.
+The build number is the branch's commit count. Set `STINT_SMOKE_INTEL=1` to also smoke-test the Intel slice under Rosetta; macOS shows a notice about Intel apps afterwards.
 
-The macOS app lives in `macos/`, an Xcode project. Its Swift code calls the Rust core through `crates/stint-ffi`, whose static library and generated Swift bindings `just ffi` writes to `macos/Generated/`. Run `just ffi` once before building in Xcode.
+Release builds update themselves with [Sparkle](https://sparkle-project.org). They read the appcast attached to the latest GitHub release, and install only archives signed with the EdDSA key whose public half is in `macos/sparkle-public-key.txt`. Debug builds never update.
 
-The landing page at [stint.vumht.dev](https://stint.vumht.dev) is a static page in `web/`, served by a Cloudflare Worker. `just web` serves it locally, and pushes to `main` that change `web/` deploy it.
+## Acknowledgements
 
-Workspace crates live under `crates/`:
-
-- `crates/stint-core`: Domain types, SQLite WAL storage, and pace calculations.
-- `crates/stint-providers`: Account sign-in through the provider CLIs, Keychain logins with renewal, and quota clients for Claude, Codex, and Antigravity (read through `agy`).
-- `crates/stint-ffi`: The core as the macOS app sees it, exported to Swift with UniFFI.
-- `crates/stint-dev`: The `add-account`, `remove-account`, and `usage` development commands.
+- [Pitboard](https://github.com/datlechin/pitboard) by datlechin, where the idea for Stint came from.
+- [Sparkle](https://sparkle-project.org) for in-app updates.
+- [UniFFI](https://github.com/mozilla/uniffi-rs) for the bridge between the Rust core and Swift.
 
 ## License
 

@@ -290,7 +290,7 @@ mod tests {
         let mut accounts = mock::scenario("antigravity", now()).unwrap();
         accounts.truncate(1);
         accounts[0].error = Some(FetchError::CliMissing);
-        let row = &overview(&accounts, false, 5, now()).accounts[0];
+        let row = &overview(&accounts, &ProviderId::ALL, false, 5, now()).accounts[0];
         let issue = row.issue.as_ref().unwrap();
         assert_eq!(issue.title, "Antigravity CLI not installed");
         assert_eq!(

@@ -25,7 +25,7 @@ use stint_providers::{Accounts, Vault};
 use menu::MenuData;
 pub use menu::{Command, Dot, Entry};
 pub use pin::MenuBarStyle;
-use quota::{QuotaState, Refresh, Source};
+use quota::{OrderError, QuotaState, Refresh, Source};
 use signin::Target;
 pub use signin::{SignInListener, SignInSession};
 pub use window::{AccountRow, Issue, Overview, Provider, Severity};
@@ -273,27 +273,23 @@ impl Stint {
         )
     }
 
-    /// Moves a provider's accounts to place `to` among the providers, and remembers it.
-    /// `to` counts every provider, as [`Overview::providers`] lists them.
-    pub fn move_provider(&self, provider: Provider, to: u32) -> Result<(), StintError> {
-        let to = usize::try_from(to).unwrap_or(usize::MAX);
+    /// Saves the order the menu and the window list providers and accounts in: `providers`
+    /// first, then any left out; and within each provider, its accounts as `accounts` lists
+    /// them. `accounts` must name every account.
+    pub fn set_order(
+        &self,
+        providers: Vec<Provider>,
+        accounts: Vec<i64>,
+    ) -> Result<(), StintError> {
+        let providers: Vec<_> = providers.into_iter().map(Into::into).collect();
+        let accounts: Vec<_> = accounts.into_iter().map(AccountId::new).collect();
         self.state()
-            .move_provider(provider.into(), to)
-            .map_err(|err| signin::store_failure(&err))?;
-        self.listener.changed();
-        Ok(())
-    }
-
-    /// Moves an account to place `to` among its provider's accounts, and remembers it.
-    pub fn move_account(&self, id: i64, to: u32) -> Result<(), StintError> {
-        let to = usize::try_from(to).unwrap_or(usize::MAX);
-        self.state()
-            .move_account(AccountId::new(id), to)
+            .set_order(&providers, &accounts)
             .map_err(|err| match err {
-                StoreError::AccountNotFound(_) => {
-                    StintError::Message("That account was removed.".to_owned())
-                }
-                err => signin::store_failure(&err),
+                OrderError::Stale => StintError::Message(
+                    "Accounts changed while you were reordering. Try again.".to_owned(),
+                ),
+                OrderError::Store(err) => signin::store_failure(&err),
             })?;
         self.listener.changed();
         Ok(())
@@ -612,23 +608,22 @@ mod tests {
     }
 
     #[test]
-    fn menu_window_and_pin_follow_a_move() {
+    fn menu_window_and_pin_follow_a_new_order() {
         let counter = Arc::new(Counter::default());
         let stint = Stint::new(Some("default".into()), counter).unwrap();
-        stint.move_provider(Provider::Codex, 0).unwrap();
-        let codex: Vec<i64> = stint
-            .overview()
-            .accounts
-            .iter()
-            .filter(|row| row.provider == Provider::Codex)
-            .map(|row| row.id)
-            .collect();
-        stint.move_account(codex[2], 0).unwrap();
+        let mut ids: Vec<i64> = stint.overview().accounts.iter().map(|row| row.id).collect();
+        ids.reverse();
+        stint.set_order(vec![Provider::Codex], ids.clone()).unwrap();
 
         let overview = stint.overview();
-        assert_eq!(overview.providers[0], Provider::Codex);
-        assert_eq!(overview.accounts[0].id, codex[2]);
-        assert_eq!(overview.pinned_account, Some(codex[2]));
+        assert_eq!(
+            overview.providers,
+            [Provider::Codex, Provider::Claude, Provider::Antigravity]
+        );
+        let first_codex = overview.accounts[0].id;
+        assert_eq!(overview.accounts[0].provider, Provider::Codex);
+        assert_eq!(first_codex, ids[1]);
+        assert_eq!(overview.pinned_account, Some(first_codex));
         let in_menu: Vec<i64> = stint
             .menu()
             .entries
@@ -641,7 +636,7 @@ mod tests {
         let in_window: Vec<i64> = overview.accounts.iter().map(|row| row.id).collect();
         assert_eq!(in_menu, in_window);
         assert!(matches!(
-            stint.move_account(99, 0),
+            stint.set_order(vec![], vec![1]),
             Err(StintError::Message(_))
         ));
     }

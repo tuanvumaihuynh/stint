@@ -38,6 +38,16 @@ pub(crate) struct AccountQuota {
     pub(crate) error: Option<FetchError>,
 }
 
+/// Why a new order was not saved.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum OrderError {
+    /// Accounts were added or removed since the order was read.
+    #[error("the accounts changed")]
+    Stale,
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
+
 /// Where the accounts come from.
 pub(crate) enum Source {
     /// Accounts added in Stint: their stored snapshots, refreshed from the providers.
@@ -114,55 +124,39 @@ impl QuotaState {
         self.providers = provider_order(&self.source);
     }
 
-    /// Moves `provider` to place `to` in the provider order, and saves the order.
-    pub(crate) fn move_provider(
+    /// Saves a new order: `providers` first, then any it leaves out in their old order, and
+    /// within each provider its accounts as they come in `ids`. `ids` must name every
+    /// account, so a list from before an account was added or removed is refused.
+    pub(crate) fn set_order(
         &mut self,
-        provider: ProviderId,
-        to: usize,
-    ) -> Result<(), StoreError> {
-        let mut order = self.providers.clone();
-        order.retain(|p| *p != provider);
-        order.insert(to.min(order.len()), provider);
+        providers: &[ProviderId],
+        ids: &[AccountId],
+    ) -> Result<(), OrderError> {
+        let mut known: Vec<AccountId> = self.accounts.iter().map(|a| a.id).collect();
+        let mut given = ids.to_vec();
+        known.sort_unstable();
+        given.sort_unstable();
+        if known != given {
+            return Err(OrderError::Stale);
+        }
+
+        let mut order = providers.to_vec();
+        for provider in &self.providers {
+            if !order.contains(provider) {
+                order.push(*provider);
+            }
+        }
         if let Source::Store(store) = &mut self.source {
             store.set_provider_order(&order)?;
+            store.set_account_order(ids)?;
         }
-        self.providers = order;
-        let providers = &self.providers;
-        self.accounts
-            .sort_by_key(|account| providers.iter().position(|p| *p == account.provider));
-        Ok(())
-    }
 
-    /// Moves account `id` to place `to` among its provider's accounts, and saves the order.
-    pub(crate) fn move_account(&mut self, id: AccountId, to: usize) -> Result<(), StoreError> {
-        let mut accounts = self.accounts.clone();
-        let from = accounts
-            .iter()
-            .position(|a| a.id == id)
-            .ok_or(StoreError::AccountNotFound(id))?;
-        let account = accounts.remove(from);
-        let provider = account.provider;
-        let siblings: Vec<usize> = accounts
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| a.provider == provider)
-            .map(|(at, _)| at)
-            .collect();
-        let at = match (siblings.get(to), siblings.last()) {
-            (Some(&at), _) => at,
-            (None, Some(&last)) => last + 1,
-            (None, None) => from,
+        let rank = |account: &AccountQuota| {
+            let provider = order.iter().position(|p| *p == account.provider);
+            (provider, ids.iter().position(|id| *id == account.id))
         };
-        accounts.insert(at, account);
-        if let Source::Store(store) = &mut self.source {
-            let ids: Vec<AccountId> = accounts
-                .iter()
-                .filter(|a| a.provider == provider)
-                .map(|a| a.id)
-                .collect();
-            store.set_account_order(&ids)?;
-        }
-        self.accounts = accounts;
+        self.accounts.sort_by_key(rank);
+        self.providers = order;
         Ok(())
     }
 
@@ -324,38 +318,40 @@ mod tests {
         state.accounts.iter().map(|a| a.id.get()).collect()
     }
 
-    #[test]
-    fn made_up_accounts_move_within_their_provider() {
-        let mut state = QuotaState::new(Source::Mock("default".into()));
-        // Claude 1-3, Codex 4-6, Antigravity 7.
-        assert_eq!(ids(&state), [1, 2, 3, 4, 5, 6, 7]);
-        state.move_account(AccountId::new(1), 2).unwrap();
-        assert_eq!(ids(&state), [2, 3, 1, 4, 5, 6, 7]);
-        state.move_account(AccountId::new(6), 0).unwrap();
-        assert_eq!(ids(&state), [2, 3, 1, 6, 4, 5, 7]);
-        // Past the end is the end.
-        state.move_account(AccountId::new(2), 9).unwrap();
-        assert_eq!(ids(&state), [3, 1, 2, 6, 4, 5, 7]);
-        assert!(matches!(
-            state.move_account(AccountId::new(99), 0),
-            Err(StoreError::AccountNotFound(_))
-        ));
+    fn order(ids: &[i64]) -> Vec<AccountId> {
+        ids.iter().copied().map(AccountId::new).collect()
     }
 
     #[test]
-    fn made_up_providers_move_with_their_accounts() {
+    fn made_up_accounts_take_a_new_order() {
         let mut state = QuotaState::new(Source::Mock("default".into()));
-        state.move_provider(ProviderId::Antigravity, 0).unwrap();
+        // Claude 1-3, Codex 4-6, Antigravity 7.
+        assert_eq!(ids(&state), [1, 2, 3, 4, 5, 6, 7]);
+        state
+            .set_order(&[ProviderId::Codex], &order(&[6, 4, 5, 3, 1, 2, 7]))
+            .unwrap();
         assert_eq!(
             state.providers,
             [
-                ProviderId::Antigravity,
+                ProviderId::Codex,
                 ProviderId::Claude,
-                ProviderId::Codex
+                ProviderId::Antigravity
             ]
         );
-        assert_eq!(ids(&state), [7, 1, 2, 3, 4, 5, 6]);
-        state.move_provider(ProviderId::Antigravity, 9).unwrap();
+        assert_eq!(ids(&state), [6, 4, 5, 3, 1, 2, 7]);
+    }
+
+    #[test]
+    fn an_order_missing_an_account_is_refused() {
+        let mut state = QuotaState::new(Source::Mock("default".into()));
+        assert!(matches!(
+            state.set_order(&ProviderId::ALL, &order(&[1, 2, 3, 4, 5, 6])),
+            Err(OrderError::Stale)
+        ));
+        assert!(matches!(
+            state.set_order(&ProviderId::ALL, &order(&[1, 2, 3, 4, 5, 6, 99])),
+            Err(OrderError::Stale)
+        ));
         assert_eq!(ids(&state), [1, 2, 3, 4, 5, 6, 7]);
     }
 
@@ -373,7 +369,9 @@ mod tests {
             store.insert_account(&account, Timestamp::now()).unwrap();
         }
         let mut state = QuotaState::new(Source::Store(store));
-        state.move_provider(ProviderId::Codex, 0).unwrap();
+        state
+            .set_order(&[ProviderId::Codex], &order(&[2, 1]))
+            .unwrap();
         state.reload();
         assert_eq!(state.providers[0], ProviderId::Codex);
         assert_eq!(ids(&state), [2, 1]);

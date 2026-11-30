@@ -60,6 +60,8 @@ final class SettingsModel {
     var signIn: SignInFlow?
     /// The account whose removal is being confirmed.
     var removing: AccountRow?
+    /// The Edit Order sheet is open.
+    var editingOrder = false
 
     var canGoBack: Bool { !back.isEmpty }
     var canGoForward: Bool { !forward.isEmpty }

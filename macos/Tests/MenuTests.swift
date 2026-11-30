@@ -30,13 +30,14 @@ final class MenuTests: XCTestCase {
 
     func testReorderingMovesTheMenuAndThePin() throws {
         let stint = try Stint(mock: "default", listener: QuietListener())
-        try stint.moveProvider(provider: .codex, to: 0)
-        let codex = stint.overview().accounts.filter { $0.provider == .codex }.map(\.id)
-        try stint.moveAccount(id: codex[2], to: 0)
+        let ids = stint.overview().accounts.map(\.id).reversed()
+        try stint.setOrder(providers: [.codex], accounts: Array(ids))
 
         let overview = stint.overview()
         XCTAssertEqual(overview.providers, [.codex, .claude, .antigravity])
-        XCTAssertEqual(overview.pinnedAccount, codex[2])
+        let codex = overview.accounts.filter { $0.provider == .codex }.map(\.id)
+        XCTAssertEqual(codex, ids.filter(codex.contains))
+        XCTAssertEqual(overview.pinnedAccount, codex.first)
         let inMenu = stint.menu().entries.compactMap { entry -> Int64? in
             if case let .account(id, _, _, _, _) = entry { return id }
             return nil

@@ -46,6 +46,8 @@
             let scenario: String
             let pane: Pane
             var prepare: @MainActor (SettingsWindowController, CoreClient) -> Void = { _, _ in }
+            /// Puts back shared state the shot changed, for the shots after it.
+            var finish: @MainActor (CoreClient) -> Void = { _ in }
         }
 
         private var shots: [Shot] {
@@ -61,6 +63,9 @@
                 },
                 Shot(name: "accounts", scenario: "default", pane: .accounts),
                 Shot(name: "accounts-empty", scenario: "empty", pane: .accounts),
+                Shot(name: "accounts-order", scenario: "default", pane: .accounts) { window, _ in
+                    window.model.editingOrder = true
+                },
                 Shot(name: "accounts-remove", scenario: "default", pane: .accounts) { window, core in
                     window.model.removing = core.overview.accounts.first { $0.name == "Work" }
                 },
@@ -89,13 +94,15 @@
                         try? core.setShownInMenu(side.id, false)
                     }
                 },
-                // Last: it reorders the shared default accounts.
-                Shot(name: "accounts-reordered", scenario: "default", pane: .accounts) { _, core in
-                    try? core.moveProvider(.codex, to: 0)
-                    if let last = core.overview.accounts.last(where: { $0.provider == .codex }) {
-                        try? core.moveAccount(last.id, to: 0)
+                Shot(
+                    name: "accounts-reordered", scenario: "default", pane: .accounts,
+                    prepare: { _, core in
+                        try? core.setOrder(providers: [.codex], accounts: core.overview.accounts.map(\.id).reversed())
+                    },
+                    finish: { core in
+                        try? core.setOrder(providers: Provider.all, accounts: core.overview.accounts.map(\.id).sorted())
                     }
-                },
+                ),
             ]
         }
 
@@ -130,8 +137,10 @@
                     let file = directory.appendingPathComponent("window-\(shot.name)-\(mode).png")
                     try capture(window, to: file)
                     print("wrote \(file.path)")
+                    shot.finish(core)
                     window.model.signIn = nil
                     window.model.removing = nil
+                    window.model.editingOrder = false
                     updates.preview(available: nil)
                     window.window?.orderOut(nil)
                     try await Task.sleep(for: Self.settleDelay)

@@ -25,7 +25,7 @@ use stint_providers::{Accounts, Vault};
 use menu::MenuData;
 pub use menu::{Command, Dot, Entry};
 pub use pin::MenuBarStyle;
-use quota::{QuotaState, Refresh, Source};
+use quota::{OrderError, QuotaState, Refresh, Source};
 use signin::Target;
 pub use signin::{SignInListener, SignInSession};
 pub use window::{AccountRow, Issue, Overview, Provider, Severity};
@@ -191,6 +191,7 @@ impl Stint {
         let menu_bar = *self.menu_bar();
         let mut overview = window::overview(
             &state.accounts,
+            &state.providers,
             state.refreshing,
             self.refresh_minutes.load(Ordering::SeqCst),
             Timestamp::now(),
@@ -270,6 +271,28 @@ impl Stint {
             |store, id| store.set_shown_in_menu(id, shown),
             |account| account.shown_in_menu = shown,
         )
+    }
+
+    /// Saves the order the menu and the window list providers and accounts in: `providers`
+    /// first, then any left out; and within each provider, its accounts as `accounts` lists
+    /// them. `accounts` must name every account.
+    pub fn set_order(
+        &self,
+        providers: Vec<Provider>,
+        accounts: Vec<i64>,
+    ) -> Result<(), StintError> {
+        let providers: Vec<_> = providers.into_iter().map(Into::into).collect();
+        let accounts: Vec<_> = accounts.into_iter().map(AccountId::new).collect();
+        self.state()
+            .set_order(&providers, &accounts)
+            .map_err(|err| match err {
+                OrderError::Stale => StintError::Message(
+                    "Accounts changed while you were reordering. Try again.".to_owned(),
+                ),
+                OrderError::Store(err) => signin::store_failure(&err),
+            })?;
+        self.listener.changed();
+        Ok(())
     }
 
     /// Stops tracking an account and deletes its saved login.
@@ -582,6 +605,40 @@ mod tests {
         stint.remove_account(accounts[3].id).unwrap();
         assert_eq!(stint.overview().pinned_account, Some(accounts[0].id));
         assert_eq!(stint.menu().status_text.as_deref(), Some("77%"));
+    }
+
+    #[test]
+    fn menu_window_and_pin_follow_a_new_order() {
+        let counter = Arc::new(Counter::default());
+        let stint = Stint::new(Some("default".into()), counter).unwrap();
+        let mut ids: Vec<i64> = stint.overview().accounts.iter().map(|row| row.id).collect();
+        ids.reverse();
+        stint.set_order(vec![Provider::Codex], ids.clone()).unwrap();
+
+        let overview = stint.overview();
+        assert_eq!(
+            overview.providers,
+            [Provider::Codex, Provider::Claude, Provider::Antigravity]
+        );
+        let first_codex = overview.accounts[0].id;
+        assert_eq!(overview.accounts[0].provider, Provider::Codex);
+        assert_eq!(first_codex, ids[1]);
+        assert_eq!(overview.pinned_account, Some(first_codex));
+        let in_menu: Vec<i64> = stint
+            .menu()
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Account { id, .. } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        let in_window: Vec<i64> = overview.accounts.iter().map(|row| row.id).collect();
+        assert_eq!(in_menu, in_window);
+        assert!(matches!(
+            stint.set_order(vec![], vec![1]),
+            Err(StintError::Message(_))
+        ));
     }
 
     #[test]

@@ -12,16 +12,17 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, TransactionBehavior};
 use rusqlite_migration::{M, Migrations};
 
 use super::QuotaStore;
-use crate::account::{AccountId, AccountProfile, NewAccount};
+use crate::account::{AccountId, AccountProfile, NewAccount, ProviderId};
 use crate::error::StoreError;
 use crate::quota::QuotaSnapshot;
 
 // Append only. Each entry is one schema version tracked in `user_version`.
-static MIGRATION_LIST: [M<'static>; 4] = [
+static MIGRATION_LIST: [M<'static>; 5] = [
     M::up(include_str!("sqlite/migrations/0001_init.sql")),
     M::up(include_str!("sqlite/migrations/0002_tracked_accounts.sql")),
     M::up(include_str!("sqlite/migrations/0003_window_settings.sql")),
     M::up(include_str!("sqlite/migrations/0004_antigravity.sql")),
+    M::up(include_str!("sqlite/migrations/0005_account_order.sql")),
 ];
 static MIGRATIONS: Migrations<'static> = Migrations::from_slice(&MIGRATION_LIST);
 const SCHEMA_VERSION: usize = MIGRATION_LIST.len();
@@ -103,7 +104,22 @@ impl QuotaStore for SqliteStore {
     }
 
     fn accounts(&self) -> Result<Vec<AccountProfile>, StoreError> {
-        accounts::list(&self.conn)
+        let providers = settings::provider_order(&self.conn)?;
+        let mut accounts = accounts::list(&self.conn)?;
+        accounts.sort_by_key(|account| providers.iter().position(|p| *p == account.provider));
+        Ok(accounts)
+    }
+
+    fn set_account_order(&mut self, ids: &[AccountId]) -> Result<(), StoreError> {
+        accounts::set_order(&mut self.conn, ids)
+    }
+
+    fn provider_order(&self) -> Result<Vec<ProviderId>, StoreError> {
+        settings::provider_order(&self.conn)
+    }
+
+    fn set_provider_order(&mut self, order: &[ProviderId]) -> Result<(), StoreError> {
+        settings::set_provider_order(&self.conn, order)
     }
 
     fn remove_account(&mut self, id: AccountId) -> Result<(), StoreError> {
@@ -205,7 +221,6 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::account::ProviderId;
     use crate::quota::{Percentage, QuotaWindow, WindowKind};
 
     // Shared with the `accounts` and `snapshots` test modules.
@@ -263,6 +278,29 @@ mod tests {
             .query_row("SELECT provider FROM accounts", [], |row| row.get(0))
             .unwrap();
         assert_eq!(provider, "antigravity");
+    }
+
+    #[test]
+    fn existing_accounts_keep_the_order_they_were_added_in() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        MIGRATIONS.to_version(&mut conn, 4).unwrap();
+        for (provider, label) in [("codex", "a"), ("claude", "b"), ("claude", "c")] {
+            conn.execute(
+                "INSERT INTO accounts (provider, label, credential_key, created_at) \
+                 VALUES (?1, ?2, ?2, 0)",
+                [provider, label],
+            )
+            .unwrap();
+        }
+        MIGRATIONS.to_latest(&mut conn).unwrap();
+        let store = SqliteStore { conn };
+        let labels: Vec<String> = store
+            .accounts()
+            .unwrap()
+            .into_iter()
+            .map(|a| a.label)
+            .collect();
+        assert_eq!(labels, ["b", "c", "a"]);
     }
 
     #[test]

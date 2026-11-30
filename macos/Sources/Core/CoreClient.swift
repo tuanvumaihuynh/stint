@@ -56,6 +56,11 @@ final class CoreClient {
         try stint.setMenuBarStyle(style: style)
     }
 
+    /// Saves the order of providers and, within each, of accounts; `accounts` names them all.
+    func setOrder(providers: [Provider], accounts: [Int64]) throws {
+        try stint.setOrder(providers: providers, accounts: accounts)
+    }
+
     func remove(_ id: Int64) throws {
         try stint.removeAccount(id: id)
     }

@@ -1,6 +1,5 @@
 use stint_core::{AccountId, WindowKind};
 
-use crate::menu;
 use crate::quota::{AccountQuota, FetchError};
 
 pub(crate) const PIN_SETTING: &str = "menu_bar_account";
@@ -40,17 +39,14 @@ pub(crate) fn parse_pin(value: &str) -> Option<AccountId> {
     value.parse().ok().map(AccountId::new)
 }
 
-/// The pinned account: the stored one while it exists, else the first in provider order.
+/// The pinned account: the stored one while it exists, else the first in the saved order.
 pub(crate) fn effective(accounts: &[AccountQuota], stored: Option<AccountId>) -> Option<AccountId> {
     if let Some(id) = stored
         && accounts.iter().any(|a| a.id == id)
     {
         return Some(id);
     }
-    menu::PROVIDERS
-        .iter()
-        .find_map(|provider| accounts.iter().find(|a| a.provider == *provider))
-        .map(|a| a.id)
+    accounts.first().map(|a| a.id)
 }
 
 /// The status item text for `account` in `style`, or `None` for the icon alone.
@@ -104,16 +100,12 @@ mod tests {
     }
 
     #[test]
-    fn pin_falls_back_to_the_first_account_in_provider_order() {
+    fn pin_falls_back_to_the_first_account_in_the_saved_order() {
         let mut list = accounts("default");
-        // Listed out of provider order, as the database may return them.
-        list.reverse();
-        let first = list
-            .iter()
-            .find(|a| a.provider == ProviderId::Claude)
-            .unwrap()
-            .id;
-        assert_eq!(effective(&list, None), Some(first));
+        // Codex moved first.
+        list.rotate_left(3);
+        assert_eq!(list[0].provider, ProviderId::Codex);
+        assert_eq!(effective(&list, None), Some(list[0].id));
         assert_eq!(effective(&[], None), None);
     }
 

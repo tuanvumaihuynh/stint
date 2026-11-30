@@ -7,7 +7,7 @@ struct MenuBarPane: View {
 
     var body: some View {
         let accounts = core.overview.accounts
-        let firstProvider = Provider.all.first { provider in accounts.contains { $0.provider == provider } }
+        let firstProvider = accounts.first?.provider
         Form {
             if accounts.isEmpty {
                 Section {
@@ -34,7 +34,7 @@ struct MenuBarPane: View {
                     Text("Status Bar Display")
                 }
             }
-            ForEach(Provider.all, id: \.self) { provider in
+            ForEach(core.overview.providers, id: \.self) { provider in
                 let rows = accounts.filter { $0.provider == provider }
                 if !rows.isEmpty {
                     Section {
@@ -70,7 +70,7 @@ struct MenuBarPane: View {
                         let shown = accounts.filter(\.shownInMenu).count
                         Text("\(shown) of \(accounts.count) accounts visible in menu bar")
                         Spacer()
-                        Text("Order follows provider groups")
+                        Text("Reorder accounts in Accounts")
                     }
                     .font(.subheadline)
                     .foregroundStyle(.tertiary)

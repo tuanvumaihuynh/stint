@@ -1,6 +1,7 @@
 import SwiftUI
 
-/// Every account, grouped by provider, with what each one last reported.
+/// Every account, grouped by provider, with what each one last reported. The toolbar's
+/// order button sets the order this pane and the menu share.
 struct AccountsPane: View {
     let core: CoreClient
     @Bindable var model: SettingsModel
@@ -14,10 +15,10 @@ struct AccountsPane: View {
                 EmptyAccounts(add: addAccount)
             } else {
                 Form {
-                    ForEach(Provider.all, id: \.self) { provider in
+                    ForEach(overview.providers, id: \.self) { provider in
                         let rows = overview.accounts.filter { $0.provider == provider }
                         if !rows.isEmpty {
-                            Section(provider.title) {
+                            Section {
                                 ForEach(rows, id: \.id) { account in
                                     AccountRowView(
                                         account: account,
@@ -26,6 +27,8 @@ struct AccountsPane: View {
                                         remove: { model.removing = account }
                                     )
                                 }
+                            } header: {
+                                Text(provider.title)
                             }
                         }
                     }
@@ -40,11 +43,20 @@ struct AccountsPane: View {
         }
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
+                if overview.accounts.count > 1 {
+                    Button("Set Account Order", systemImage: "arrow.up.arrow.down") { model.editingOrder = true }
+                        .help("Change the order of providers and accounts here and in the menu")
+                }
                 Button("Refresh", systemImage: "arrow.clockwise", action: core.refresh)
                     .disabled(overview.accounts.isEmpty || overview.refreshing)
                     .help("Refresh every account now")
                 Button("Add Account", systemImage: "plus", action: addAccount)
                     .help("Add an account")
+            }
+        }
+        .sheet(isPresented: $model.editingOrder) {
+            OrderSheet(overview: overview) { providers, accounts in
+                try core.setOrder(providers: providers, accounts: accounts)
             }
         }
         .sheet(item: $renaming) { account in

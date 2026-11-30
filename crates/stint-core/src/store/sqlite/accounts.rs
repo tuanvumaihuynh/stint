@@ -5,9 +5,11 @@ use crate::account::{AccountId, AccountProfile, NewAccount};
 use crate::error::StoreError;
 use crate::sql::Millis;
 
+// New accounts go after the others of their provider.
 const INSERT: &str = "
-    INSERT INTO accounts (provider, label, email, plan, credential_key, created_at)
-    VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
+    INSERT INTO accounts (provider, label, email, plan, credential_key, created_at, sort_order)
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6,
+        (SELECT COALESCE(MAX(sort_order), -1) + 1 FROM accounts WHERE provider = ?1))";
 
 const COLUMNS: &str = "id, provider, label, email, plan, credential_key, shown_in_menu, created_at";
 
@@ -20,6 +22,8 @@ const RENAME: &str = "UPDATE accounts SET label = ?2 WHERE id = ?1";
 const SET_LOGIN: &str = "UPDATE accounts SET email = ?2, plan = ?3 WHERE id = ?1";
 
 const SET_SHOWN: &str = "UPDATE accounts SET shown_in_menu = ?2 WHERE id = ?1";
+
+const SET_SORT_ORDER: &str = "UPDATE accounts SET sort_order = ?2 WHERE id = ?1";
 
 pub(super) fn insert(
     conn: &mut Connection,
@@ -52,7 +56,9 @@ pub(super) fn insert(
 }
 
 pub(super) fn list(conn: &Connection) -> Result<Vec<AccountProfile>, StoreError> {
-    let mut select = conn.prepare_cached(&format!("SELECT {COLUMNS} FROM accounts ORDER BY id"))?;
+    let mut select = conn.prepare_cached(&format!(
+        "SELECT {COLUMNS} FROM accounts ORDER BY sort_order, id"
+    ))?;
     let rows = select.query_map([], from_row)?;
     let accounts = rows.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(accounts)
@@ -103,6 +109,20 @@ pub(super) fn set_shown_in_menu(
         .prepare_cached(SET_SHOWN)?
         .execute(params![id, shown])?;
     found(changed, id)
+}
+
+pub(super) fn set_order(conn: &mut Connection, ids: &[AccountId]) -> Result<(), StoreError> {
+    let tx = conn.transaction()?;
+
+    let mut update = tx.prepare_cached(SET_SORT_ORDER)?;
+    for (&id, position) in ids.iter().zip(0_i64..) {
+        let changed = update.execute(params![id, position])?;
+        found(changed, id)?;
+    }
+    drop(update);
+
+    tx.commit()?;
+    Ok(())
 }
 
 /// Fails with [`StoreError::AccountNotFound`] when a statement changed no row.
@@ -170,6 +190,46 @@ mod tests {
         assert_eq!(personal.credential_key, "claude-personal");
         assert_eq!(personal.created_at, t0());
         assert_eq!(store.accounts().unwrap(), vec![personal, work, codex]);
+    }
+
+    #[test]
+    fn accounts_keep_a_saved_order_and_new_ones_go_last() {
+        let mut store = store();
+        let add = |store: &mut super::super::SqliteStore, provider, label| {
+            store
+                .insert_account(&new_account(provider, label), t0())
+                .unwrap()
+                .id
+        };
+        let a = add(&mut store, ProviderId::Claude, "a");
+        let b = add(&mut store, ProviderId::Claude, "b");
+        let codex = add(&mut store, ProviderId::Codex, "c");
+        let ids = |store: &super::super::SqliteStore| -> Vec<AccountId> {
+            store
+                .accounts()
+                .unwrap()
+                .into_iter()
+                .map(|a| a.id)
+                .collect()
+        };
+
+        store.set_account_order(&[b, a]).unwrap();
+        assert_eq!(ids(&store), [b, a, codex]);
+
+        let d = add(&mut store, ProviderId::Claude, "d");
+        assert_eq!(ids(&store), [b, a, d, codex]);
+
+        store
+            .set_provider_order(&[ProviderId::Codex, ProviderId::Claude])
+            .unwrap();
+        assert_eq!(ids(&store), [codex, b, a, d]);
+
+        assert!(matches!(
+            store.set_account_order(&[a, AccountId::new(99)]),
+            Err(StoreError::AccountNotFound(_))
+        ));
+        // A failed reorder changes nothing.
+        assert_eq!(ids(&store), [codex, b, a, d]);
     }
 
     #[test]

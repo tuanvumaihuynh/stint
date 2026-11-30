@@ -1,6 +1,8 @@
 use jiff::Timestamp;
 use std::collections::HashMap;
-use stint_core::{AccountId, ProviderId, QuotaSnapshot, QuotaStore, QuotaWindow, SqliteStore};
+use stint_core::{
+    AccountId, ProviderId, QuotaSnapshot, QuotaStore, QuotaWindow, SqliteStore, StoreError,
+};
 use stint_providers::{Accounts, ProviderError};
 
 use crate::mock;
@@ -38,6 +40,16 @@ pub(crate) struct AccountQuota {
     pub(crate) error: Option<FetchError>,
 }
 
+/// Why a new order was not saved.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum OrderError {
+    /// Accounts were added or removed since the order was read.
+    #[error("the accounts changed")]
+    Stale,
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
+
 /// Where the accounts come from.
 pub(crate) enum Source {
     /// Accounts added in Stint: their stored snapshots, refreshed from the providers.
@@ -48,7 +60,10 @@ pub(crate) enum Source {
 
 /// Every tracked account and whether a refresh is running.
 pub(crate) struct QuotaState {
+    /// In the saved order: grouped by provider in `providers` order.
     pub(crate) accounts: Vec<AccountQuota>,
+    /// Every provider in the saved order, including those without accounts.
+    pub(crate) providers: Vec<ProviderId>,
     pub(crate) refreshing: bool,
     source: Source,
     // Why each account's last refresh failed; cleared by its next success.
@@ -73,9 +88,11 @@ impl QuotaState {
     pub(crate) fn new(source: Source) -> Self {
         let errors = HashMap::new();
         let accounts = load(&source, &errors, Timestamp::now());
+        let providers = provider_order(&source);
         let refreshing = false;
         Self {
             accounts,
+            providers,
             refreshing,
             source,
             errors,
@@ -106,6 +123,43 @@ impl QuotaState {
         // Forget failures of removed accounts.
         self.errors.retain(|id, _| ids.contains(id));
         self.accounts = stored(store, &self.errors);
+        self.providers = provider_order(&self.source);
+    }
+
+    /// Saves a new order: `providers` first, then any it leaves out in their old order, and
+    /// within each provider its accounts as they come in `ids`. `ids` must name every
+    /// account, so a list from before an account was added or removed is refused.
+    pub(crate) fn set_order(
+        &mut self,
+        providers: &[ProviderId],
+        ids: &[AccountId],
+    ) -> Result<(), OrderError> {
+        let mut known: Vec<AccountId> = self.accounts.iter().map(|a| a.id).collect();
+        let mut given = ids.to_vec();
+        known.sort_unstable();
+        given.sort_unstable();
+        if known != given {
+            return Err(OrderError::Stale);
+        }
+
+        let mut order = providers.to_vec();
+        for provider in &self.providers {
+            if !order.contains(provider) {
+                order.push(*provider);
+            }
+        }
+        if let Source::Store(store) = &mut self.source {
+            store.set_provider_order(&order)?;
+            store.set_account_order(ids)?;
+        }
+
+        let rank = |account: &AccountQuota| {
+            let provider = order.iter().position(|p| *p == account.provider);
+            (provider, ids.iter().position(|id| *id == account.id))
+        };
+        self.accounts.sort_by_key(rank);
+        self.providers = order;
+        Ok(())
     }
 
     /// Marks a refresh as running and says what it has to fetch. A refresh already
@@ -215,6 +269,17 @@ fn load(
     }
 }
 
+/// The saved provider order; made-up accounts use the default one.
+fn provider_order(source: &Source) -> Vec<ProviderId> {
+    let Source::Store(store) = source else {
+        return ProviderId::ALL.to_vec();
+    };
+    store.provider_order().unwrap_or_else(|err| {
+        eprintln!("stint: read the provider order: {err}");
+        ProviderId::ALL.to_vec()
+    })
+}
+
 /// The stored accounts with their last snapshots and refresh failures.
 fn stored(store: &SqliteStore, errors: &HashMap<AccountId, FetchError>) -> Vec<AccountQuota> {
     let accounts = match store.accounts() {
@@ -251,6 +316,69 @@ mod tests {
     use jiff::SignedDuration;
 
     use super::*;
+
+    fn ids(state: &QuotaState) -> Vec<i64> {
+        state.accounts.iter().map(|a| a.id.get()).collect()
+    }
+
+    fn order(ids: &[i64]) -> Vec<AccountId> {
+        ids.iter().copied().map(AccountId::new).collect()
+    }
+
+    #[test]
+    fn made_up_accounts_take_a_new_order() {
+        let mut state = QuotaState::new(Source::Mock("default".into()));
+        // Claude 1-3, Codex 4-6, Antigravity 7.
+        assert_eq!(ids(&state), [1, 2, 3, 4, 5, 6, 7]);
+        state
+            .set_order(&[ProviderId::Codex], &order(&[6, 4, 5, 3, 1, 2, 7]))
+            .unwrap();
+        assert_eq!(
+            state.providers,
+            [
+                ProviderId::Codex,
+                ProviderId::Claude,
+                ProviderId::Antigravity
+            ]
+        );
+        assert_eq!(ids(&state), [6, 4, 5, 3, 1, 2, 7]);
+    }
+
+    #[test]
+    fn an_order_missing_an_account_is_refused() {
+        let mut state = QuotaState::new(Source::Mock("default".into()));
+        assert!(matches!(
+            state.set_order(&ProviderId::ALL, &order(&[1, 2, 3, 4, 5, 6])),
+            Err(OrderError::Stale)
+        ));
+        assert!(matches!(
+            state.set_order(&ProviderId::ALL, &order(&[1, 2, 3, 4, 5, 6, 99])),
+            Err(OrderError::Stale)
+        ));
+        assert_eq!(ids(&state), [1, 2, 3, 4, 5, 6, 7]);
+    }
+
+    #[test]
+    fn stored_order_survives_a_reload() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        for (provider, label) in [(ProviderId::Claude, "a"), (ProviderId::Codex, "b")] {
+            let account = stint_core::NewAccount {
+                provider,
+                label: label.into(),
+                email: None,
+                plan: None,
+                credential_key: label.into(),
+            };
+            store.insert_account(&account, Timestamp::now()).unwrap();
+        }
+        let mut state = QuotaState::new(Source::Store(store));
+        state
+            .set_order(&[ProviderId::Codex], &order(&[2, 1]))
+            .unwrap();
+        state.reload();
+        assert_eq!(state.providers[0], ProviderId::Codex);
+        assert_eq!(ids(&state), [2, 1]);
+    }
 
     #[test]
     fn provider_errors_map_to_menu_states() {

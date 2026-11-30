@@ -86,11 +86,16 @@ impl Command {
     }
 }
 
-pub(crate) const PROVIDERS: [ProviderId; 3] = [
-    ProviderId::Claude,
-    ProviderId::Codex,
-    ProviderId::Antigravity,
-];
+/// The providers of `accounts`, in the order their accounts first appear.
+pub(crate) fn providers_of(accounts: &[AccountQuota]) -> Vec<ProviderId> {
+    let mut providers = Vec::new();
+    for account in accounts {
+        if !providers.contains(&account.provider) {
+            providers.push(account.provider);
+        }
+    }
+    providers
+}
 
 /// The menu rows for `data` as of `now`.
 pub(crate) fn entries(data: &MenuData, now: Timestamp) -> Vec<Entry> {
@@ -105,14 +110,8 @@ pub(crate) fn entries(data: &MenuData, now: Timestamp) -> Vec<Entry> {
         });
         rows.push(command(Command::AddAccount, None, true));
     } else {
-        for provider in PROVIDERS {
-            let mut group = accounts
-                .iter()
-                .filter(|a| a.provider == provider)
-                .peekable();
-            if group.peek().is_none() {
-                continue;
-            }
+        for provider in providers_of(accounts) {
+            let group = accounts.iter().filter(|a| a.provider == provider);
             rows.push(Entry::Section {
                 title: provider_name(provider).to_owned(),
             });

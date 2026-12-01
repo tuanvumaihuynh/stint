@@ -1,7 +1,8 @@
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use std::collections::HashMap;
 use stint_core::{
-    AccountId, ProviderId, QuotaSnapshot, QuotaStore, QuotaWindow, SqliteStore, StoreError,
+    AccountId, AccountProfile, ProviderId, QuotaSnapshot, QuotaStore, QuotaWindow, SqliteStore,
+    StoreError,
 };
 use stint_providers::{Accounts, ProviderError};
 
@@ -68,7 +69,13 @@ pub(crate) struct QuotaState {
     source: Source,
     // Why each account's last refresh failed; cleared by its next success.
     errors: HashMap<AccountId, FetchError>,
+    // When each Antigravity account's plan was last read, since launch.
+    plans_read: HashMap<AccountId, Timestamp>,
 }
+
+/// How long an Antigravity plan read is trusted. A plan changes rarely, and a read opens
+/// an agy session, so it is not read on every refresh.
+const PLAN_MAX_AGE: SignedDuration = SignedDuration::from_hours(24);
 
 /// What a refresh has to do after [`QuotaState::begin_refresh`].
 pub(crate) enum Refresh {
@@ -87,8 +94,8 @@ pub(crate) struct Job {
     pub(crate) id: AccountId,
     /// Names the Keychain item that holds the account's login.
     pub(crate) key: String,
-    /// Whether to read the plan too: Antigravity quota reads leave it out, so an
-    /// Antigravity account without one asks agy for it.
+    /// Whether to read the plan too: Antigravity quota reads leave it out, so agy is
+    /// asked for it once after launch, then every [`PLAN_MAX_AGE`], or while it is unknown.
     pub(crate) wants_plan: bool,
 }
 
@@ -98,8 +105,16 @@ pub(crate) type FetchResult = Result<Vec<QuotaWindow>, ProviderError>;
 pub(crate) struct Fetched {
     pub(crate) id: AccountId,
     pub(crate) quota: FetchResult,
-    /// The plan, when the job wanted it and the provider said.
-    pub(crate) plan: Option<String>,
+    pub(crate) plan: PlanRead,
+}
+
+/// Whether a refresh read an account's plan.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PlanRead {
+    /// Not wanted, or the read failed.
+    Unread,
+    /// The plan, or `None` when the provider named none.
+    Read(Option<String>),
 }
 
 impl QuotaState {
@@ -114,6 +129,7 @@ impl QuotaState {
             refreshing,
             source,
             errors,
+            plans_read: HashMap::new(),
         }
     }
 
@@ -186,6 +202,7 @@ impl QuotaState {
         if self.refreshing {
             return Refresh::Busy;
         }
+        let now = Timestamp::now();
         let jobs = match &self.source {
             Source::Mock(_) => {
                 self.refreshing = true;
@@ -196,8 +213,7 @@ impl QuotaState {
                     .into_iter()
                     .map(|profile| Job {
                         id: profile.id,
-                        wants_plan: profile.provider == ProviderId::Antigravity
-                            && profile.plan.is_none(),
+                        wants_plan: plan_due(&profile, self.plans_read.get(&profile.id), now),
                         key: profile.credential_key,
                     })
                     .collect::<Vec<_>>(),
@@ -208,7 +224,7 @@ impl QuotaState {
             },
         };
         if jobs.is_empty() {
-            self.accounts = load(&self.source, &self.errors, Timestamp::now());
+            self.accounts = load(&self.source, &self.errors, now);
             return Refresh::Reloaded;
         }
         self.refreshing = true;
@@ -232,8 +248,12 @@ impl QuotaState {
             return;
         };
         for Fetched { id, quota, plan } in results {
-            if let Some(plan) = plan {
-                save_plan(store, id, &plan);
+            if let PlanRead::Read(plan) = plan {
+                self.plans_read.insert(id, now);
+                // A read that names no plan keeps the known one.
+                if let Some(plan) = plan {
+                    save_plan(store, id, &plan);
+                }
             }
             match quota {
                 Ok(windows) => {
@@ -257,8 +277,15 @@ impl QuotaState {
     }
 }
 
+/// Whether a refresh reads an account's plan, given when it was last read.
+fn plan_due(profile: &AccountProfile, read: Option<&Timestamp>, now: Timestamp) -> bool {
+    profile.provider == ProviderId::Antigravity
+        && (profile.plan.is_none()
+            || read.is_none_or(|read| now.duration_since(*read) >= PLAN_MAX_AGE))
+}
+
 /// Fetches each account in turn, and the plan of those that want it once their quota
-/// read succeeds. A failed plan read only leaves the plan unknown.
+/// read succeeds. A failed plan read is tried again on the next refresh.
 pub(crate) async fn fetch_all(accounts: &Accounts, jobs: Vec<Job>) -> Vec<Fetched> {
     let mut results = Vec::with_capacity(jobs.len());
     for Job {
@@ -269,12 +296,15 @@ pub(crate) async fn fetch_all(accounts: &Accounts, jobs: Vec<Job>) -> Vec<Fetche
     {
         let quota = accounts.fetch(&key).await;
         let plan = if wants_plan && quota.is_ok() {
-            accounts.plan(&key).await.unwrap_or_else(|err| {
-                eprintln!("stint: read account {id} plan: {err}");
-                None
-            })
+            match accounts.plan(&key).await {
+                Ok(plan) => PlanRead::Read(plan),
+                Err(err) => {
+                    eprintln!("stint: read account {id} plan: {err}");
+                    PlanRead::Unread
+                }
+            }
         } else {
-            None
+            PlanRead::Unread
         };
         results.push(Fetched { id, quota, plan });
     }
@@ -285,6 +315,7 @@ pub(crate) async fn fetch_all(accounts: &Accounts, jobs: Vec<Job>) -> Vec<Fetche
 fn save_plan(store: &mut SqliteStore, id: AccountId, plan: &str) {
     let email = match store.accounts() {
         Ok(accounts) => match accounts.into_iter().find(|account| account.id == id) {
+            Some(account) if account.plan.as_deref() == Some(plan) => return,
             Some(account) => account.email,
             // Removed while the refresh ran.
             None => return,
@@ -437,32 +468,53 @@ mod tests {
     }
 
     #[test]
-    fn only_antigravity_accounts_without_a_plan_want_one() {
-        let mut store = SqliteStore::open_in_memory().unwrap();
-        for (provider, label, plan) in [
-            (ProviderId::Antigravity, "a", None),
-            (ProviderId::Antigravity, "b", Some("Google AI Pro")),
-            (ProviderId::Claude, "c", None),
-        ] {
-            let account = stint_core::NewAccount {
-                provider,
-                label: label.into(),
-                email: None,
-                plan: plan.map(Into::into),
-                credential_key: label.into(),
-            };
-            store.insert_account(&account, Timestamp::now()).unwrap();
-        }
-        let mut state = QuotaState::new(Source::Store(store));
-        let Refresh::Fetch { jobs } = state.begin_refresh() else {
-            panic!("expected a fetch");
+    fn antigravity_plans_are_read_after_launch_then_daily() {
+        let now: Timestamp = "2026-12-01T10:00:00Z".parse().unwrap();
+        let profile = |provider, plan: Option<&str>| AccountProfile {
+            id: AccountId::new(1),
+            provider,
+            label: "a".into(),
+            email: None,
+            plan: plan.map(Into::into),
+            credential_key: "a".into(),
+            shown_in_menu: true,
+            created_at: now,
         };
-        let mut wanted: Vec<_> = jobs
-            .iter()
-            .map(|job| (job.key.as_str(), job.wants_plan))
-            .collect();
-        wanted.sort_unstable();
-        assert_eq!(wanted, [("a", true), ("b", false), ("c", false)]);
+        let known = profile(ProviderId::Antigravity, Some("Google AI Pro"));
+        let unknown = profile(ProviderId::Antigravity, None);
+        let hour_ago = now - SignedDuration::from_hours(1);
+        let day_ago = now - PLAN_MAX_AGE;
+        // Not yet read since launch.
+        assert!(plan_due(&known, None, now));
+        assert!(!plan_due(&known, Some(&hour_ago), now));
+        assert!(plan_due(&known, Some(&day_ago), now));
+        // An unknown plan is asked for on every refresh.
+        assert!(plan_due(&unknown, Some(&hour_ago), now));
+        // Other providers' plans come with their sign-in.
+        assert!(!plan_due(&profile(ProviderId::Claude, None), None, now));
+    }
+
+    #[test]
+    fn a_read_without_a_plan_keeps_the_known_one() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let account = stint_core::NewAccount {
+            provider: ProviderId::Antigravity,
+            label: "Personal".into(),
+            email: None,
+            plan: Some("Google AI Pro".into()),
+            credential_key: "k".into(),
+        };
+        let id = store.insert_account(&account, Timestamp::now()).unwrap().id;
+        let mut state = QuotaState::new(Source::Store(store));
+        let now = Timestamp::now();
+        let fetched = Fetched {
+            id,
+            quota: Ok(Vec::new()),
+            plan: PlanRead::Read(None),
+        };
+        state.apply(vec![fetched], now);
+        assert_eq!(state.accounts[0].plan.as_deref(), Some("Google AI Pro"));
+        assert_eq!(state.plans_read.get(&id), Some(&now));
     }
 
     #[test]
@@ -480,7 +532,7 @@ mod tests {
         let fetched = Fetched {
             id,
             quota: Ok(Vec::new()),
-            plan: Some("Google AI Pro".into()),
+            plan: PlanRead::Read(Some("Google AI Pro".into())),
         };
         state.apply(vec![fetched], Timestamp::now());
         let account = &state.accounts[0];

@@ -46,7 +46,7 @@ How accounts sign in:
 - **Claude and Codex:** Stint runs the provider's own sign-in (`claude auth login` or `codex login`) in a private directory, so your normal CLI login is untouched. The CLI must be installed.
 - **Antigravity:** Stint runs the [Antigravity CLI](https://antigravity.google/docs/getting-started/) (`agy`) with a private home directory. Sign in to Google in your browser, then paste the code it shows into Stint within a minute. `agy` must be installed.
 
-Stint then saves the login to your Keychain. It renews Claude and Codex logins as they expire; for Antigravity, it reads quota by running `agy -p /usage` with the saved login in a private home, and `agy` renews the login itself.
+Stint then saves the login to your Keychain. It renews Claude and Codex logins as they expire; for Antigravity, it reads quota by running `agy -p /usage` with the saved login in a private home, reads the plan once from a session opened with `agy acp`, and `agy` renews the login itself.
 
 Usage history is stored in `~/Library/Application Support/Stint/stint.db`.
 

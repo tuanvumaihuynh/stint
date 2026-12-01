@@ -74,6 +74,23 @@ impl Accounts {
         }
     }
 
+    /// The plan of the account whose login is saved under `key`, read from agy for
+    /// Antigravity accounts, whose quota reads leave it out. Other providers' plans come
+    /// with their sign-in, so this is `None` for them.
+    pub async fn plan(&self, key: &str) -> Result<Option<String>, ProviderError> {
+        let _lock = self.lock(key)?;
+        let Credential::Antigravity(login) = self.vault.load(key)? else {
+            return Ok(None);
+        };
+        let read = antigravity::plan(&login, &self.runs_dir).await?;
+        if let Some(renewed) = read.renewed
+            && let Err(err) = self.save(key, &Credential::Antigravity(renewed))
+        {
+            eprintln!("stint: save renewed login {key}: {err}");
+        }
+        Ok(read.plan)
+    }
+
     async fn renew(&self, key: &str, credential: &Credential) -> Result<Credential, ProviderError> {
         let now = Timestamp::now();
         let renewed = match credential {

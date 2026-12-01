@@ -2,10 +2,11 @@
 //!
 //! Every sign-in and every quota read runs agy with a private home and file token
 //! storage, so it never reads or changes the person's own agy login or its Keychain item.
-//! agy renews an expired access token itself while it reads quota; Stint keeps what agy
-//! leaves behind.
+//! agy renews an expired access token itself while it reads quota or the plan; Stint
+//! keeps what agy leaves behind.
 
 mod login;
+mod tier;
 mod usage;
 
 use std::ffi::OsStr;
@@ -48,6 +49,14 @@ pub(crate) struct Read {
     pub(crate) renewed: Option<AntigravityLogin>,
 }
 
+/// What a plan read found.
+pub(crate) struct Plan {
+    /// The plan, such as "Google AI Pro", when agy reports one.
+    pub(crate) plan: Option<String>,
+    /// The login as agy left it, when agy renewed it during the read.
+    pub(crate) renewed: Option<AntigravityLogin>,
+}
+
 /// The sign-in to run in `home`: agy asks for a sign-in, prints the Google sign-in link,
 /// reads the code the callback page shows from stdin, then reads quota once.
 pub(crate) fn sign_in_command(agy: &Path, home: &Path) -> Command {
@@ -74,19 +83,19 @@ pub(crate) async fn usage(login: &AntigravityLogin, runs: &Path) -> Result<Read,
     read(&agy, login, runs).await
 }
 
+/// Reads an account's plan by opening an agy session with its login in a fresh home
+/// under `runs`.
+pub(crate) async fn plan(login: &AntigravityLogin, runs: &Path) -> Result<Plan, ProviderError> {
+    let agy = signin::find_program(PROGRAM)?;
+    read_plan(&agy, login, runs).await
+}
+
 async fn read(
     program: &Path,
     login: &AntigravityLogin,
     runs: &Path,
 ) -> Result<Read, ProviderError> {
-    // Logins saved before Stint signed in through agy cannot be handed to it.
-    let saved = login.agy.as_ref().ok_or(ProviderError::SignInExpired)?;
-    let saved = login::Document::read(saved.clone())?;
-    remove_stale_runs(runs);
-    let run = Run::create(runs)?;
-    let file = login::token_file(&run.home);
-    login::write(&file, &saved.value)?;
-
+    let (saved, run) = prepare(login, runs)?;
     let mut command = tokio::process::Command::from(isolated(program, &run.home));
     command
         .args(USAGE)
@@ -102,14 +111,49 @@ async fn read(
         })?
         .map_err(ProviderError::io(program))?;
     let windows = usage::read(&output.stdout, output.status.code())?;
+    Ok(Read {
+        windows,
+        renewed: renewed(&run, &saved),
+    })
+}
 
-    let renewed = login::load(&file)
+async fn read_plan(
+    program: &Path,
+    login: &AntigravityLogin,
+    runs: &Path,
+) -> Result<Plan, ProviderError> {
+    let (saved, run) = prepare(login, runs)?;
+    let command = tokio::process::Command::from(isolated(program, &run.home));
+    let plan = tokio::time::timeout(RUN_LIMIT, tier::ask(command, &run.work))
+        .await
+        .map_err(|_| {
+            ProviderError::CliFailed(format!("no answer within {} s", RUN_LIMIT.as_secs()))
+        })??;
+    Ok(Plan {
+        plan,
+        renewed: renewed(&run, &saved),
+    })
+}
+
+/// A fresh run whose home holds the account's login.
+fn prepare(login: &AntigravityLogin, runs: &Path) -> Result<(login::Document, Run), ProviderError> {
+    // Logins saved before Stint signed in through agy cannot be handed to it.
+    let saved = login.agy.as_ref().ok_or(ProviderError::SignInExpired)?;
+    let saved = login::Document::read(saved.clone())?;
+    remove_stale_runs(runs);
+    let run = Run::create(runs)?;
+    login::write(&login::token_file(&run.home), &saved.value)?;
+    Ok((saved, run))
+}
+
+/// The login agy left in the run's home, when it differs from the one handed to it.
+fn renewed(run: &Run, saved: &login::Document) -> Option<AntigravityLogin> {
+    login::load(&login::token_file(&run.home))
         .ok()
         .filter(|left| left.value != saved.value && left.email == saved.email)
         .map(|left| AntigravityLogin {
             agy: Some(left.value),
-        });
-    Ok(Read { windows, renewed })
+        })
 }
 
 fn isolated(program: impl AsRef<OsStr>, home: &Path) -> Command {
@@ -219,6 +263,99 @@ mod tests {
         std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
         fs::set_permissions(&path, permissions).unwrap();
         path
+    }
+
+    // Plays `agy acp`: answers initialize and session/new, with a notification between,
+    // may renew the login, then stays up like the real server until it is killed.
+    fn fake_acp(dir: &Path, session: &str, renew: bool) -> PathBuf {
+        let renewed = if renew {
+            let mut value = saved();
+            value["token"]["access_token"] = json!("new-access");
+            format!(
+                "printf '%s' '{value}' > \"$HOME/.gemini/antigravity-cli/antigravity-oauth-token\""
+            )
+        } else {
+            String::new()
+        };
+        let script = format!(
+            "#!/bin/sh
+             [ \"$1\" = acp ] || exit 7
+             [ \"${FILE_STORAGE}\" = 1 ] || exit 9
+             read -r line
+             case \"$line\" in *initialize*) ;; *) exit 6;; esac
+             echo '{{\"jsonrpc\":\"2.0\",\"method\":\"notice\"}}'
+             echo '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{}}}}'
+             read -r line
+             case \"$line\" in *session/new*) ;; *) exit 6;; esac
+             {renewed}
+             tr -d '\\n' < '{session}'
+             echo
+             exec sleep 30"
+        );
+        let path = dir.join("agy");
+        fs::write(&path, script).unwrap();
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+        fs::set_permissions(&path, permissions).unwrap();
+        path
+    }
+
+    fn run_plan(agy: &Path, login: &AntigravityLogin, runs: &Path) -> Result<Plan, ProviderError> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(read_plan(agy, login, runs))
+    }
+
+    #[test]
+    fn reads_the_plan_from_a_session_and_keeps_a_renewed_login() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let runs = dir.path().join("runs");
+        let agy = fake_acp(dir.path(), &testdata("acp_session_new.json"), true);
+        let started = std::time::Instant::now();
+        let read = run_plan(&agy, &login(), &runs).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "agy acp was not killed"
+        );
+        assert_eq!(read.plan.as_deref(), Some("Google AI Pro"));
+        let renewed = read.renewed.unwrap().agy.unwrap();
+        assert_eq!(renewed["token"]["access_token"], "new-access");
+        // The run's home, and the session agy saved in it, are gone.
+        assert_eq!(fs::read_dir(&runs).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_session_without_a_tier_has_no_plan() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let session = dir.path().join("session.json");
+        fs::write(
+            &session,
+            r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s"}}"#,
+        )
+        .unwrap();
+        let agy = fake_acp(dir.path(), session.to_str().unwrap(), false);
+        let read = run_plan(&agy, &login(), &dir.path().join("runs")).unwrap();
+        assert_eq!(read.plan, None);
+        assert!(read.renewed.is_none());
+    }
+
+    #[test]
+    fn a_refused_session_is_a_failure() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let session = dir.path().join("session.json");
+        fs::write(
+            &session,
+            r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Authentication required"}}"#,
+        )
+        .unwrap();
+        let agy = fake_acp(dir.path(), session.to_str().unwrap(), false);
+        let err = run_plan(&agy, &login(), &dir.path().join("runs"))
+            .err()
+            .unwrap();
+        assert!(matches!(&err, ProviderError::CliFailed(_)), "{err}");
+        assert!(!err.to_string().contains("Authentication"));
     }
 
     fn run(agy: &Path, login: &AntigravityLogin, runs: &Path) -> Result<Read, ProviderError> {

@@ -79,10 +79,28 @@ pub(crate) enum Refresh {
     /// Pretend to fetch, then call [`QuotaState::finish_mock`].
     Mock,
     /// Fetch these accounts, then call [`QuotaState::apply`].
-    Fetch { jobs: Vec<(AccountId, String)> },
+    Fetch { jobs: Vec<Job> },
+}
+
+/// One account a refresh reads.
+pub(crate) struct Job {
+    pub(crate) id: AccountId,
+    /// Names the Keychain item that holds the account's login.
+    pub(crate) key: String,
+    /// Whether to read the plan too: Antigravity quota reads leave it out, so an
+    /// Antigravity account without one asks agy for it.
+    pub(crate) wants_plan: bool,
 }
 
 pub(crate) type FetchResult = Result<Vec<QuotaWindow>, ProviderError>;
+
+/// What a refresh read for one account.
+pub(crate) struct Fetched {
+    pub(crate) id: AccountId,
+    pub(crate) quota: FetchResult,
+    /// The plan, when the job wanted it and the provider said.
+    pub(crate) plan: Option<String>,
+}
 
 impl QuotaState {
     pub(crate) fn new(source: Source) -> Self {
@@ -176,7 +194,12 @@ impl QuotaState {
             Source::Store(store) => match store.accounts() {
                 Ok(profiles) => profiles
                     .into_iter()
-                    .map(|profile| (profile.id, profile.credential_key))
+                    .map(|profile| Job {
+                        id: profile.id,
+                        wants_plan: profile.provider == ProviderId::Antigravity
+                            && profile.plan.is_none(),
+                        key: profile.credential_key,
+                    })
                     .collect::<Vec<_>>(),
                 Err(err) => {
                     eprintln!("stint: read accounts: {err}");
@@ -203,13 +226,16 @@ impl QuotaState {
     }
 
     /// Stores fresh numbers and remembers failures, then reloads the accounts.
-    pub(crate) fn apply(&mut self, results: Vec<(AccountId, FetchResult)>, now: Timestamp) {
+    pub(crate) fn apply(&mut self, results: Vec<Fetched>, now: Timestamp) {
         self.refreshing = false;
         let Source::Store(store) = &mut self.source else {
             return;
         };
-        for (id, result) in results {
-            match result {
+        for Fetched { id, quota, plan } in results {
+            if let Some(plan) = plan {
+                save_plan(store, id, &plan);
+            }
+            match quota {
                 Ok(windows) => {
                     self.errors.remove(&id);
                     let snapshot = QuotaSnapshot {
@@ -231,16 +257,46 @@ impl QuotaState {
     }
 }
 
-/// Fetches each account in turn.
-pub(crate) async fn fetch_all(
-    accounts: &Accounts,
-    jobs: Vec<(AccountId, String)>,
-) -> Vec<(AccountId, FetchResult)> {
+/// Fetches each account in turn, and the plan of those that want it once their quota
+/// read succeeds. A failed plan read only leaves the plan unknown.
+pub(crate) async fn fetch_all(accounts: &Accounts, jobs: Vec<Job>) -> Vec<Fetched> {
     let mut results = Vec::with_capacity(jobs.len());
-    for (id, key) in jobs {
-        results.push((id, accounts.fetch(&key).await));
+    for Job {
+        id,
+        key,
+        wants_plan,
+    } in jobs
+    {
+        let quota = accounts.fetch(&key).await;
+        let plan = if wants_plan && quota.is_ok() {
+            accounts.plan(&key).await.unwrap_or_else(|err| {
+                eprintln!("stint: read account {id} plan: {err}");
+                None
+            })
+        } else {
+            None
+        };
+        results.push(Fetched { id, quota, plan });
     }
     results
+}
+
+/// Saves a plan read during a refresh, keeping the account's email.
+fn save_plan(store: &mut SqliteStore, id: AccountId, plan: &str) {
+    let email = match store.accounts() {
+        Ok(accounts) => match accounts.into_iter().find(|account| account.id == id) {
+            Some(account) => account.email,
+            // Removed while the refresh ran.
+            None => return,
+        },
+        Err(err) => {
+            eprintln!("stint: read accounts: {err}");
+            return;
+        }
+    };
+    if let Err(err) = store.set_account_login(id, email.as_deref(), Some(plan)) {
+        eprintln!("stint: save account {id} plan: {err}");
+    }
 }
 
 /// How the menu reports a failed refresh.
@@ -378,6 +434,58 @@ mod tests {
         state.reload();
         assert_eq!(state.providers[0], ProviderId::Codex);
         assert_eq!(ids(&state), [2, 1]);
+    }
+
+    #[test]
+    fn only_antigravity_accounts_without_a_plan_want_one() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        for (provider, label, plan) in [
+            (ProviderId::Antigravity, "a", None),
+            (ProviderId::Antigravity, "b", Some("Google AI Pro")),
+            (ProviderId::Claude, "c", None),
+        ] {
+            let account = stint_core::NewAccount {
+                provider,
+                label: label.into(),
+                email: None,
+                plan: plan.map(Into::into),
+                credential_key: label.into(),
+            };
+            store.insert_account(&account, Timestamp::now()).unwrap();
+        }
+        let mut state = QuotaState::new(Source::Store(store));
+        let Refresh::Fetch { jobs } = state.begin_refresh() else {
+            panic!("expected a fetch");
+        };
+        let mut wanted: Vec<_> = jobs
+            .iter()
+            .map(|job| (job.key.as_str(), job.wants_plan))
+            .collect();
+        wanted.sort_unstable();
+        assert_eq!(wanted, [("a", true), ("b", false), ("c", false)]);
+    }
+
+    #[test]
+    fn a_plan_read_in_a_refresh_is_saved_with_the_email_kept() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let account = stint_core::NewAccount {
+            provider: ProviderId::Antigravity,
+            label: "Personal".into(),
+            email: Some("someone@example.com".into()),
+            plan: None,
+            credential_key: "k".into(),
+        };
+        let id = store.insert_account(&account, Timestamp::now()).unwrap().id;
+        let mut state = QuotaState::new(Source::Store(store));
+        let fetched = Fetched {
+            id,
+            quota: Ok(Vec::new()),
+            plan: Some("Google AI Pro".into()),
+        };
+        state.apply(vec![fetched], Timestamp::now());
+        let account = &state.accounts[0];
+        assert_eq!(account.plan.as_deref(), Some("Google AI Pro"));
+        assert_eq!(account.email.as_deref(), Some("someone@example.com"));
     }
 
     #[test]

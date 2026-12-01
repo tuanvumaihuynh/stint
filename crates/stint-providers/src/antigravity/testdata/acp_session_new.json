@@ -1,0 +1,73 @@
+{
+  "jsonrpc": "2.0",
+  "result": {
+    "sessionId": "00000000-0000-4000-8000-000000000000",
+    "models": {
+      "availableModels": [
+        {
+          "modelId": "gemini-4-neon-high",
+          "name": "Gemini 4 Neon (High)"
+        },
+        {
+          "modelId": "gemini-4-neon-xhigh",
+          "name": "Gemini 4 Neon (XHigh)"
+        }
+      ],
+      "currentModelId": "gemini-4-neon-high"
+    },
+    "modes": {
+      "currentModeId": "default",
+      "availableModes": [
+        {
+          "id": "default",
+          "name": "Default",
+          "description": "Ask before edits and commands, per your permission settings."
+        },
+        {
+          "id": "accept-edits",
+          "name": "Accept edits",
+          "description": "Approve file edits in the workspace without asking."
+        },
+        {
+          "id": "auto",
+          "name": "Auto",
+          "description": "Approve edits and safe commands; ask before irreversible actions."
+        },
+        {
+          "id": "plan",
+          "name": "Plan",
+          "description": "Plan carefully before executing a task."
+        }
+      ]
+    },
+    "configOptions": [
+      {
+        "id": "model",
+        "name": "Model",
+        "category": "model",
+        "type": "select",
+        "currentValue": "gemini-4-neon",
+        "options": [
+          {
+            "value": "gemini-4-neon",
+            "name": "Gemini 4 Neon"
+          },
+          {
+            "value": "gemini-4-carbon",
+            "name": "Gemini 4 Carbon"
+          }
+        ]
+      }
+    ],
+    "_meta": {
+      "antigravity": {
+        "tier": {
+          "name": "Google AI Pro",
+          "id": "g1-pro-tier",
+          "upgradeUri": "https://antigravity.google/g1-upgrade"
+        }
+      }
+    }
+  },
+  "id": 2
+}

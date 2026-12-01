@@ -111,6 +111,12 @@ fn usage(provider: ProviderId, name: &str) -> anyhow::Result<()> {
     let windows = runtime()?
         .block_on(accounts.fetch(&account.credential_key))
         .with_context(|| format!("read the quota of {provider} account {name:?}"))?;
+    let plan = runtime()?
+        .block_on(accounts.plan(&account.credential_key))
+        .with_context(|| format!("read the plan of {provider} account {name:?}"))?;
+    if let Some(plan) = plan.or(account.plan) {
+        println!("Plan: {plan}");
+    }
     if windows.is_empty() {
         println!("No quota windows reported.");
     }

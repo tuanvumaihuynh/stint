@@ -10,10 +10,10 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     let model = SettingsModel()
     private let core: CoreClient
 
-    init(core: CoreClient, updates: Updates? = nil) {
+    init(core: CoreClient, updates: Updates? = nil, notifier: UsageNotifier? = nil) {
         self.core = core
         let hosting = NSHostingController(
-            rootView: SettingsView(core: core, model: model).environment(updates)
+            rootView: SettingsView(core: core, model: model).environment(updates).environment(notifier)
         )
         hosting.sceneBridgingOptions = [.toolbars, .title]
         let window = NSWindow(contentViewController: hosting)

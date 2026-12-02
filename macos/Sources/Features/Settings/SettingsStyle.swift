@@ -29,6 +29,7 @@ struct TileColors {
     static let general = TileColors(hex: (0x9C9CA4, 0x787880), dark: (0x8F8F98, 0x696972))
     static let accounts = TileColors(hex: (0x7472EE, 0x5654D6), dark: (0x7D7BF6, 0x5E5CE6))
     static let menuBar = TileColors(hex: (0x3EC4F6, 0x1296D2), dark: (0x52CEF9, 0x1FA2DE))
+    static let notifications = TileColors(hex: (0xFF6A5F, 0xF0342A), dark: (0xFF7369, 0xE8443A))
 
     private init(hex light: (Int, Int), dark: (Int, Int)) {
         self.light = (Color(hex: light.0), Color(hex: light.1))

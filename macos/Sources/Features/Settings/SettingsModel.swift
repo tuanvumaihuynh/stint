@@ -5,6 +5,7 @@ enum Pane: String, CaseIterable, Identifiable {
     case general
     case accounts
     case menuBar
+    case notifications
 
     var id: Self { self }
 
@@ -13,6 +14,7 @@ enum Pane: String, CaseIterable, Identifiable {
         case .general: "General"
         case .accounts: "Accounts"
         case .menuBar: "Menu Bar"
+        case .notifications: "Notifications"
         }
     }
 
@@ -21,6 +23,7 @@ enum Pane: String, CaseIterable, Identifiable {
         case .general: "gearshape.fill"
         case .accounts: "person.2.fill"
         case .menuBar: "menubar.rectangle"
+        case .notifications: "bell.badge.fill"
         }
     }
 
@@ -29,6 +32,7 @@ enum Pane: String, CaseIterable, Identifiable {
         case .general: .general
         case .accounts: .accounts
         case .menuBar: .menuBar
+        case .notifications: .notifications
         }
     }
 
@@ -38,6 +42,7 @@ enum Pane: String, CaseIterable, Identifiable {
         case .general: ["general", "refresh", "interval", "launch", "login", "startup", "version"]
         case .accounts: ["accounts", "add", "sign in", "rename", "remove", "claude", "codex"]
         case .menuBar: ["menu bar", "menu", "show", "hide", "visible"]
+        case .notifications: ["notifications", "alerts", "threshold", "5-hour", "usage", "banner"]
         }
     }
 

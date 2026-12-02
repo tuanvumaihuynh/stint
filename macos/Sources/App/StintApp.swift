@@ -45,6 +45,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var notifier: UsageNotifier?
     private var termination: DispatchSourceSignal?
 
+    // The notification delegate must be set before launch finishes, or the click on a
+    // banner that launched Stint is lost.
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        guard !CommandLine.arguments.contains("--launch-check") else { return }
+        let notifier = UsageNotifier.start()
+        notifier.onOpen = { [weak self] in self?.settingsWindow()?.show(.accounts) }
+        self.notifier = notifier
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         let launchCheck = CommandLine.arguments.contains("--launch-check")
         let core: CoreClient
@@ -75,17 +84,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             },
             updates: updates
         )
-        let notifier = UsageNotifier.start()
-        notifier.onOpen = { [weak self] in self?.settingsWindow()?.show(.accounts) }
-        self.notifier = notifier
+        let notifier = notifier
         core.onChange = {
             statusMenu.update()
-            notifier.post(core.takeAlerts())
+            notifier?.post(core.takeAlerts())
         }
         updates?.onChange = { statusMenu.update() }
         self.updates = updates
         statusMenu.update()
-        notifier.post(core.takeAlerts())
+        notifier?.post(core.takeAlerts())
         self.core = core
         self.statusMenu = statusMenu
     }

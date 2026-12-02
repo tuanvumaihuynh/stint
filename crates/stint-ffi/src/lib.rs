@@ -142,6 +142,7 @@ impl Stint {
             stored(alerts::ENABLED_SETTING).as_deref(),
             stored(alerts::THRESHOLD_SETTING).as_deref(),
             stored(alerts::SENT_SETTING).as_deref(),
+            Timestamp::now(),
         );
         let starts_refreshing = match &source {
             Source::Store(_) => true,
@@ -240,13 +241,16 @@ impl Stint {
     pub fn take_alerts(&self) -> Vec<UsageAlert> {
         let mut state = self.state();
         let mut alerts = self.alerts();
-        let before = alerts.sent.clone();
         let due = alerts.take(&state.accounts, Timestamp::now());
-        if alerts.sent != before
-            && let Some(store) = state.store_mut()
-            && let Err(err) = store.set_setting(alerts::SENT_SETTING, &alerts.sent_value())
-        {
-            eprintln!("stint: remember the usage alerts sent: {err}");
+        // Retried on the next call when it fails; the alerts are not returned again.
+        if let Some(value) = alerts.unsaved() {
+            match state
+                .store_mut()
+                .map(|store| store.set_setting(alerts::SENT_SETTING, &value))
+            {
+                Some(Err(err)) => eprintln!("stint: remember the usage alerts sent: {err}"),
+                _ => alerts.saved(value),
+            }
         }
         due
     }
@@ -352,6 +356,7 @@ impl Stint {
             state.accounts.retain(|account| account.id != id);
             drop(state);
             self.forget_pin(None, id);
+            self.alerts().forget(id);
             self.listener.changed();
             return Ok(());
         };
@@ -365,6 +370,7 @@ impl Stint {
             .remove_account(id)
             .map_err(|err| signin::store_failure(&err))?;
         self.forget_pin(Some(store), id);
+        self.alerts().forget(id);
         state.reload();
         drop(state);
         if let Some(key) = key

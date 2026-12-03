@@ -84,6 +84,7 @@ pub struct Overview {
     pub footer: String,
     /// "Updated 2m ago" for the newest numbers, or `None` before any.
     pub updated: Option<String>,
+    /// A refresh the user asked for is running. Scheduled refreshes run quietly.
     pub refreshing: bool,
     pub refresh_minutes: u32,
     /// The account the menu bar shows; `None` only without accounts.
@@ -103,6 +104,7 @@ pub(crate) fn overview(
     accounts: &[AccountQuota],
     providers: &[ProviderId],
     refreshing: bool,
+    fetching: bool,
     refresh_minutes: u32,
     now: Timestamp,
 ) -> Overview {
@@ -110,6 +112,7 @@ pub(crate) fn overview(
     let data = MenuData {
         accounts: accounts.to_vec(),
         refreshing,
+        fetching,
         pinned: None,
     };
     let summary = match menu::header(&data, offline) {
@@ -119,7 +122,7 @@ pub(crate) fn overview(
     Overview {
         accounts: accounts
             .iter()
-            .map(|account| row(account, offline, now))
+            .map(|account| row(account, fetching, offline, now))
             .collect(),
         providers: providers.iter().copied().map(Provider::from).collect(),
         summary,
@@ -138,14 +141,19 @@ pub(crate) fn overview(
     }
 }
 
-fn row(account: &AccountQuota, offline: bool, now: Timestamp) -> AccountRow {
+fn row(account: &AccountQuota, fetching: bool, offline: bool, now: Timestamp) -> AccountRow {
+    let readings = if menu::loading(account, fetching) {
+        "Loading…".to_owned()
+    } else {
+        menu::readings(&account.windows, now)
+    };
     AccountRow {
         id: account.id.get(),
         provider: account.provider.into(),
         name: account.name.clone(),
         email: account.email.clone(),
         plan: account.plan.clone(),
-        readings: menu::readings(&account.windows, now),
+        readings,
         issue: issue(account, offline, now),
         updated: account.fetched_at.map(|at| updated(now, at)),
         shown_in_menu: account.shown_in_menu,
@@ -268,7 +276,7 @@ mod tests {
             ProviderId::Claude,
             ProviderId::Antigravity,
         ];
-        let overview = overview(&accounts, &providers, false, 5, now());
+        let overview = overview(&accounts, &providers, false, false, 5, now());
         let ids: Vec<i64> = overview.accounts.iter().map(|row| row.id).collect();
         let expected: Vec<i64> = accounts.iter().map(|a| a.id.get()).collect();
         assert_eq!(ids, expected);
@@ -284,7 +292,7 @@ mod tests {
         let mut accounts = mock::scenario("default", now()).unwrap();
         accounts.truncate(1);
         accounts[0].error = Some(FetchError::SessionExpired);
-        let row = &overview(&accounts, &ProviderId::ALL, false, 5, now()).accounts[0];
+        let row = &overview(&accounts, &ProviderId::ALL, false, false, 5, now()).accounts[0];
         let issue = row.issue.as_ref().unwrap();
         assert_eq!(issue.title, "Session expired");
         assert!(issue.needs_sign_in);
@@ -296,7 +304,7 @@ mod tests {
         let mut accounts = mock::scenario("antigravity", now()).unwrap();
         accounts.truncate(1);
         accounts[0].error = Some(FetchError::CliMissing);
-        let row = &overview(&accounts, &ProviderId::ALL, false, 5, now()).accounts[0];
+        let row = &overview(&accounts, &ProviderId::ALL, false, false, 5, now()).accounts[0];
         let issue = row.issue.as_ref().unwrap();
         assert_eq!(issue.title, "Antigravity CLI not installed");
         assert_eq!(

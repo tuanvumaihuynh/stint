@@ -10,7 +10,10 @@ use crate::quota::{AccountQuota, FetchError};
 #[derive(Debug, Clone, Default)]
 pub(crate) struct MenuData {
     pub(crate) accounts: Vec<AccountQuota>,
+    /// A refresh the user asked for is running, so the Refresh row says so.
     pub(crate) refreshing: bool,
+    /// Any refresh is running, quiet or not. Accounts never read yet say they are loading.
+    pub(crate) fetching: bool,
     /// The account the menu bar shows.
     pub(crate) pinned: Option<AccountId>,
 }
@@ -119,7 +122,7 @@ pub(crate) fn entries(data: &MenuData, now: Timestamp) -> Vec<Entry> {
                 id: account.id.get(),
                 name: account.name.clone(),
                 plan: account.plan.clone(),
-                subtitle: subtitle(account, offline, now),
+                subtitle: subtitle(account, data.fetching, offline, now),
                 pinned: data.pinned == Some(account.id),
             }));
             rows.push(Entry::Separator);
@@ -167,8 +170,6 @@ pub(crate) fn header(data: &MenuData, offline: bool) -> Entry {
 
     let (status, dot) = if total == 0 {
         ("No accounts connected".to_owned(), Dot::Idle)
-    } else if data.refreshing {
-        (format!("Refreshing {accounts}…"), Dot::Idle)
     } else if offline {
         (format!("Offline · {accounts}"), Dot::Idle)
     } else if attention > 0 {
@@ -193,9 +194,18 @@ fn needs_attention(account: &AccountQuota, offline: bool) -> bool {
     }
 }
 
-fn subtitle(account: &AccountQuota, offline: bool, now: Timestamp) -> String {
+/// An account with nothing to show yet while a refresh reads it for the first time.
+pub(crate) fn loading(account: &AccountQuota, fetching: bool) -> bool {
+    fetching
+        && account.error.is_none()
+        && account.fetched_at.is_none()
+        && account.windows.is_empty()
+}
+
+fn subtitle(account: &AccountQuota, fetching: bool, offline: bool, now: Timestamp) -> String {
     let name = provider_name(account.provider);
     match &account.error {
+        None if loading(account, fetching) => "Loading…".to_owned(),
         None => readings(&account.windows, now),
         // Offline as a whole: show the last numbers, the header and Refresh say they are old.
         Some(FetchError::Offline) if offline && !account.windows.is_empty() => {
@@ -343,6 +353,7 @@ mod tests {
         MenuData {
             accounts: mock::scenario(scenario, now()).unwrap(),
             refreshing: mock::refreshing(scenario),
+            fetching: mock::refreshing(scenario),
             pinned: None,
         }
     }
@@ -478,10 +489,36 @@ mod tests {
     }
 
     #[test]
-    fn refreshing_disables_refresh() {
+    fn asked_refresh_shows_only_on_the_refresh_row() {
         let rows = entries(&data("refreshing"), now());
-        assert_eq!(header_of(&rows).0, "Refreshing 7 accounts…");
+        assert_eq!(
+            header_of(&rows),
+            header_of(&entries(&data("default"), now()))
+        );
         assert_eq!(refresh_of(&rows), (Some("Refreshing…".to_owned()), false));
+    }
+
+    #[test]
+    fn quiet_refresh_changes_nothing_on_screen() {
+        let quiet = MenuData {
+            fetching: true,
+            ..data("default")
+        };
+        assert_eq!(entries(&quiet, now()), entries(&data("default"), now()));
+    }
+
+    #[test]
+    fn accounts_never_read_say_they_are_loading() {
+        let mut fresh = data("single");
+        fresh.accounts[0].windows.clear();
+        fresh.accounts[0].fetched_at = None;
+        assert_eq!(
+            accounts(&entries(&fresh, now()))[0].1,
+            "No usage reported yet"
+        );
+
+        fresh.fetching = true;
+        assert_eq!(accounts(&entries(&fresh, now()))[0].1, "Loading…");
     }
 
     #[test]

@@ -90,7 +90,7 @@ impl Stint {
                 match self.save_login(target, enrolled) {
                     Ok(()) => {
                         listener.succeeded(email, plan);
-                        self.clone().refresh();
+                        self.clone().start_refresh(false);
                     }
                     Err(message) => listener.failed(message, false),
                 }

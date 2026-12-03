@@ -144,9 +144,10 @@ impl Stint {
             stored(alerts::SENT_SETTING).as_deref(),
             Timestamp::now(),
         );
-        let starts_refreshing = match &source {
-            Source::Store(_) => true,
-            Source::Mock(name) => mock::refreshing(name),
+        // A mock scenario that starts refreshing shows a refresh the user asked for.
+        let (starts_refreshing, asked) = match &source {
+            Source::Store(_) => (true, false),
+            Source::Mock(name) => (mock::refreshing(name), true),
         };
         let stint = Arc::new(Self {
             state: Mutex::new(QuotaState::new(source)),
@@ -160,7 +161,7 @@ impl Stint {
             last_refresh: Mutex::new(Instant::now()),
         });
         if starts_refreshing {
-            stint.clone().refresh();
+            stint.clone().start_refresh(asked);
         }
         if stint.accounts.is_some() {
             let weak = Arc::downgrade(&stint);
@@ -169,7 +170,7 @@ impl Stint {
                     tokio::time::sleep(POLL_TICK).await;
                     let Some(stint) = weak.upgrade() else { return };
                     if stint.refresh_due() {
-                        stint.refresh();
+                        stint.start_refresh(false);
                     }
                 }
             });
@@ -189,7 +190,13 @@ impl Stint {
         let menu_bar = *self.menu_bar();
         let pinned = pin::effective(&state.accounts, menu_bar.pinned);
         let account = state.accounts.iter().find(|a| Some(a.id) == pinned);
-        let mut menu = menu_of(&shown, state.refreshing, pinned, Timestamp::now());
+        let mut menu = menu_of(
+            &shown,
+            state.refreshing && state.asked,
+            state.refreshing,
+            pinned,
+            Timestamp::now(),
+        );
         // The same offline state as the dimmed icon, so both agree.
         menu.status_text = pin::status_text(account, menu_bar.style, menu.offline);
         menu
@@ -202,6 +209,7 @@ impl Stint {
         let mut overview = window::overview(
             &state.accounts,
             &state.providers,
+            state.refreshing && state.asked,
             state.refreshing,
             self.refresh_minutes.load(Ordering::SeqCst),
             Timestamp::now(),
@@ -409,16 +417,24 @@ impl Stint {
         self.start_sign_in(target, listener)
     }
 
-    /// Fetches every account's quota in the background. A refresh already running is not
-    /// restarted.
+    /// Fetches every account's quota in the background because the user asked, so the
+    /// refresh shows. A refresh already running is not restarted.
     pub fn refresh(self: Arc<Self>) {
-        let refresh = self.state().begin_refresh();
-        if !matches!(refresh, Refresh::Busy) {
+        self.start_refresh(true);
+    }
+}
+
+impl Stint {
+    /// Fetches every account's quota in the background. Only a refresh the user `asked`
+    /// for shows; others keep the last numbers on screen until the new ones arrive.
+    pub(crate) fn start_refresh(self: Arc<Self>, asked: bool) {
+        let refresh = self.state().begin_refresh(asked);
+        if !matches!(refresh, Refresh::Busy | Refresh::Shown) {
             *self.last_refresh() = Instant::now();
         }
         match refresh {
             Refresh::Busy => {}
-            Refresh::Reloaded => self.listener.changed(),
+            Refresh::Shown | Refresh::Reloaded => self.listener.changed(),
             Refresh::Mock => {
                 self.listener.changed();
                 let stint = self.clone();
@@ -442,9 +458,7 @@ impl Stint {
             }
         }
     }
-}
 
-impl Stint {
     fn state(&self) -> MutexGuard<'_, QuotaState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -556,7 +570,8 @@ pub fn mock_menu(scenario: &str) -> Option<Menu> {
     let pinned = pin::effective(&accounts, None);
     let account = accounts.iter().find(|a| Some(a.id) == pinned);
     let offline = menu::is_offline(&accounts);
-    let mut menu = menu_of(&accounts, mock::refreshing(scenario), pinned, now);
+    let refreshing = mock::refreshing(scenario);
+    let mut menu = menu_of(&accounts, refreshing, refreshing, pinned, now);
     menu.status_text = pin::status_text(account, MenuBarStyle::default(), offline);
     Some(menu)
 }
@@ -564,12 +579,14 @@ pub fn mock_menu(scenario: &str) -> Option<Menu> {
 fn menu_of(
     accounts: &[quota::AccountQuota],
     refreshing: bool,
+    fetching: bool,
     pinned: Option<AccountId>,
     now: Timestamp,
 ) -> Menu {
     let data = MenuData {
         accounts: accounts.to_vec(),
         refreshing,
+        fetching,
         pinned,
     };
     Menu {
@@ -608,6 +625,23 @@ mod tests {
         std::thread::sleep(MOCK_REFRESH + Duration::from_millis(500));
         assert!(!stint.state().refreshing);
         assert_eq!(counter.0.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn asking_shows_a_quiet_refresh_already_running() {
+        let counter = Arc::new(Counter::default());
+        let stint = Stint::new(Some("default".into()), counter.clone()).unwrap();
+
+        stint.clone().start_refresh(false);
+        assert!(!stint.overview().refreshing);
+        assert_eq!(counter.0.load(Ordering::SeqCst), 1);
+
+        stint.clone().refresh();
+        assert!(stint.overview().refreshing);
+        assert_eq!(counter.0.load(Ordering::SeqCst), 2);
+
+        std::thread::sleep(MOCK_REFRESH + Duration::from_millis(500));
+        assert!(!stint.overview().refreshing);
     }
 
     #[test]

@@ -66,6 +66,9 @@ pub(crate) struct QuotaState {
     /// Every provider in the saved order, including those without accounts.
     pub(crate) providers: Vec<ProviderId>,
     pub(crate) refreshing: bool,
+    /// The user asked for the running refresh, so it shows. Scheduled refreshes run
+    /// quietly behind the last numbers.
+    pub(crate) asked: bool,
     source: Source,
     // Why each account's last refresh failed; cleared by its next success.
     errors: HashMap<AccountId, FetchError>,
@@ -81,6 +84,8 @@ const PLAN_MAX_AGE: SignedDuration = SignedDuration::from_hours(24);
 pub(crate) enum Refresh {
     /// One is already running.
     Busy,
+    /// A quiet one is already running; it now shows, since the user asked.
+    Shown,
     /// There was nothing to fetch; the accounts were reloaded.
     Reloaded,
     /// Pretend to fetch, then call [`QuotaState::finish_mock`].
@@ -127,6 +132,7 @@ impl QuotaState {
             accounts,
             providers,
             refreshing,
+            asked: false,
             source,
             errors,
             plans_read: HashMap::new(),
@@ -197,15 +203,20 @@ impl QuotaState {
     }
 
     /// Marks a refresh as running and says what it has to fetch. A refresh already
-    /// running is not restarted.
-    pub(crate) fn begin_refresh(&mut self) -> Refresh {
+    /// running is not restarted. `asked` says the user asked for it, so it shows.
+    pub(crate) fn begin_refresh(&mut self, asked: bool) -> Refresh {
         if self.refreshing {
+            if asked && !self.asked {
+                self.asked = true;
+                return Refresh::Shown;
+            }
             return Refresh::Busy;
         }
         let now = Timestamp::now();
         let jobs = match &self.source {
             Source::Mock(_) => {
                 self.refreshing = true;
+                self.asked = asked;
                 return Refresh::Mock;
             }
             Source::Store(store) => match store.accounts() {
@@ -228,6 +239,7 @@ impl QuotaState {
             return Refresh::Reloaded;
         }
         self.refreshing = true;
+        self.asked = asked;
         Refresh::Fetch { jobs }
     }
 
@@ -239,11 +251,13 @@ impl QuotaState {
             }
         }
         self.refreshing = false;
+        self.asked = false;
     }
 
     /// Stores fresh numbers and remembers failures, then reloads the accounts.
     pub(crate) fn apply(&mut self, results: Vec<Fetched>, now: Timestamp) {
         self.refreshing = false;
+        self.asked = false;
         let Source::Store(store) = &mut self.source else {
             return;
         };

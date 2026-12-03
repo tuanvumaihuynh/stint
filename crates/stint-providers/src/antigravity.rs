@@ -237,6 +237,21 @@ mod tests {
         AntigravityLogin { agy: Some(saved()) }
     }
 
+    // Writes an executable script from a child shell. Writing it from the test process
+    // races with other tests spawning: a child forked while the file is open for writing
+    // keeps it open, and running the script then fails with "Text file busy".
+    fn install(path: &Path, script: &str) -> PathBuf {
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "cat > \"$0\" && chmod 755 \"$0\""])
+            .arg(path)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(&mut child.stdin.take().unwrap(), script.as_bytes()).unwrap();
+        assert!(child.wait().unwrap().success());
+        path.to_path_buf()
+    }
+
     // Plays agy: checks it was isolated, prints `reply`, and may renew the login in place.
     fn fake_agy(dir: &Path, reply: &str, renew: bool, exit: i32) -> PathBuf {
         let renewed = if renew {
@@ -257,12 +272,7 @@ mod tests {
              cat '{reply}'
              exit {exit}"
         );
-        let path = dir.join("agy");
-        fs::write(&path, script).unwrap();
-        let mut permissions = fs::metadata(&path).unwrap().permissions();
-        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
-        fs::set_permissions(&path, permissions).unwrap();
-        path
+        install(&dir.join("agy"), &script)
     }
 
     // Plays `agy acp`: answers initialize and session/new, with a notification between,
@@ -292,12 +302,7 @@ mod tests {
              echo
              exec sleep 30"
         );
-        let path = dir.join("agy");
-        fs::write(&path, script).unwrap();
-        let mut permissions = fs::metadata(&path).unwrap().permissions();
-        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
-        fs::set_permissions(&path, permissions).unwrap();
-        path
+        install(&dir.join("agy"), &script)
     }
 
     fn run_plan(agy: &Path, login: &AntigravityLogin, runs: &Path) -> Result<Plan, ProviderError> {

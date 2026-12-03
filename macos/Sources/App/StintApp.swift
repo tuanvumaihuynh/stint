@@ -42,7 +42,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusMenu: StatusMenuController?
     private var window: SettingsWindowController?
     private var updates: Updates?
+    private var notifier: UsageNotifier?
     private var termination: DispatchSourceSignal?
+
+    // The notification delegate must be set before launch finishes, or the click on a
+    // banner that launched Stint is lost.
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        guard !CommandLine.arguments.contains("--launch-check") else { return }
+        let notifier = UsageNotifier.start()
+        notifier.onOpen = { [weak self] in self?.settingsWindow()?.show(.accounts) }
+        self.notifier = notifier
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let launchCheck = CommandLine.arguments.contains("--launch-check")
@@ -74,10 +84,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             },
             updates: updates
         )
-        core.onChange = { statusMenu.update() }
+        let notifier = notifier
+        core.onChange = {
+            statusMenu.update()
+            notifier?.post(core.takeAlerts())
+        }
         updates?.onChange = { statusMenu.update() }
         self.updates = updates
         statusMenu.update()
+        notifier?.post(core.takeAlerts())
         self.core = core
         self.statusMenu = statusMenu
     }
@@ -115,7 +130,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func settingsWindow() -> SettingsWindowController? {
         if window == nil, let core {
-            window = SettingsWindowController(core: core, updates: updates)
+            window = SettingsWindowController(core: core, updates: updates, notifier: notifier)
         }
         return window
     }

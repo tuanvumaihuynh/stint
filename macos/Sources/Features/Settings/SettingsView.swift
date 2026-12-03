@@ -48,6 +48,7 @@ struct SettingsView: View {
         case .general: GeneralPane(core: core)
         case .accounts: AccountsPane(core: core, model: model)
         case .menuBar: MenuBarPane(core: core)
+        case .notifications: NotificationsPane(core: core)
         }
     }
 }

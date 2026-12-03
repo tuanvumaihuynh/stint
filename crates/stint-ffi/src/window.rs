@@ -89,6 +89,10 @@ pub struct Overview {
     /// The account the menu bar shows; `None` only without accounts.
     pub pinned_account: Option<i64>,
     pub menu_bar_style: MenuBarStyle,
+    /// 5-hour usage alerts are on.
+    pub alerts_enabled: bool,
+    /// The 5-hour percent used that sends an alert, from 50 to 100.
+    pub alert_threshold: u32,
 }
 
 /// The refresh intervals the window offers, in minutes.
@@ -129,6 +133,8 @@ pub(crate) fn overview(
         refresh_minutes,
         pinned_account: None,
         menu_bar_style: MenuBarStyle::default(),
+        alerts_enabled: true,
+        alert_threshold: crate::alerts::DEFAULT_THRESHOLD,
     }
 }
 

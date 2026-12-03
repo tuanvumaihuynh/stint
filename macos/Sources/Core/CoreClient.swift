@@ -56,6 +56,19 @@ final class CoreClient {
         try stint.setMenuBarStyle(style: style)
     }
 
+    func setAlertsEnabled(_ enabled: Bool) throws {
+        try stint.setAlertsEnabled(enabled: enabled)
+    }
+
+    func setAlertThreshold(_ percent: UInt32) throws {
+        try stint.setAlertThreshold(percent: percent)
+    }
+
+    /// The usage alerts due now; each is returned once.
+    func takeAlerts() -> [UsageAlert] {
+        stint.takeAlerts()
+    }
+
     /// Saves the order of providers and, within each, of accounts; `accounts` names them all.
     func setOrder(providers: [Provider], accounts: [Int64]) throws {
         try stint.setOrder(providers: providers, accounts: accounts)

@@ -41,6 +41,8 @@
         // Release builds show the Updates section; snapshots show it with made-up state.
         private let updates = Updates.preview(available: nil, lastChecked: Date(timeIntervalSinceNow: -2 * 3600))
 
+        private let notifier = UsageNotifier.preview(.allowed)
+
         private struct Shot {
             let name: String
             let scenario: String
@@ -94,6 +96,10 @@
                         try? core.setShownInMenu(side.id, false)
                     }
                 },
+                Shot(name: "notifications", scenario: "default", pane: .notifications),
+                Shot(name: "notifications-denied", scenario: "default", pane: .notifications) { _, _ in
+                    self.notifier.preview(.denied)
+                },
                 Shot(
                     name: "accounts-reordered", scenario: "default", pane: .accounts,
                     prepare: { _, core in
@@ -142,6 +148,7 @@
                     window.model.removing = nil
                     window.model.editingOrder = false
                     updates.preview(available: nil)
+                    notifier.preview(.allowed)
                     window.window?.orderOut(nil)
                     try await Task.sleep(for: Self.settleDelay)
                 }
@@ -170,7 +177,7 @@
                 return (window, core)
             }
             let core = try CoreClient(mock: scenario)
-            let window = SettingsWindowController(core: core, updates: updates)
+            let window = SettingsWindowController(core: core, updates: updates, notifier: notifier)
             cores.append(core)
             windows[scenario] = window
             return (window, core)

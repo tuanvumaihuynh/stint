@@ -5,6 +5,7 @@
 //! shows has changed. The app then reads [`Stint::menu`] or [`Stint::overview`] and
 //! redraws.
 
+mod alerts;
 mod format;
 mod menu;
 mod mock;
@@ -22,6 +23,7 @@ use jiff::Timestamp;
 use stint_core::{AccountId, QuotaStore, SqliteStore, StoreError};
 use stint_providers::{Accounts, Vault};
 
+pub use alerts::UsageAlert;
 use menu::MenuData;
 pub use menu::{Command, Dot, Entry};
 pub use pin::MenuBarStyle;
@@ -84,6 +86,7 @@ pub struct Stint {
     listener: Arc<dyn Listener>,
     refresh_minutes: AtomicU32,
     menu_bar: Mutex<MenuBar>,
+    alerts: Mutex<alerts::Alerts>,
     last_refresh: Mutex<Instant>,
 }
 
@@ -135,6 +138,12 @@ impl Stint {
             style: stored(pin::STYLE_SETTING)
                 .map_or_else(MenuBarStyle::default, |value| MenuBarStyle::parse(&value)),
         };
+        let alerts = alerts::Alerts::parse(
+            stored(alerts::ENABLED_SETTING).as_deref(),
+            stored(alerts::THRESHOLD_SETTING).as_deref(),
+            stored(alerts::SENT_SETTING).as_deref(),
+            Timestamp::now(),
+        );
         let starts_refreshing = match &source {
             Source::Store(_) => true,
             Source::Mock(name) => mock::refreshing(name),
@@ -147,6 +156,7 @@ impl Stint {
             listener,
             refresh_minutes: AtomicU32::new(refresh_minutes),
             menu_bar: Mutex::new(menu_bar),
+            alerts: Mutex::new(alerts),
             last_refresh: Mutex::new(Instant::now()),
         });
         if starts_refreshing {
@@ -199,7 +209,50 @@ impl Stint {
         overview.pinned_account =
             pin::effective(&state.accounts, menu_bar.pinned).map(AccountId::get);
         overview.menu_bar_style = menu_bar.style;
+        let alerts = self.alerts();
+        overview.alerts_enabled = alerts.enabled;
+        overview.alert_threshold = alerts.threshold;
         overview
+    }
+
+    /// Turns 5-hour usage alerts on or off, and remembers it.
+    pub fn set_alerts_enabled(&self, enabled: bool) -> Result<(), StintError> {
+        self.save_setting(alerts::ENABLED_SETTING, &enabled.to_string())?;
+        self.alerts().enabled = enabled;
+        self.listener.changed();
+        Ok(())
+    }
+
+    /// Sets the 5-hour percent used that sends an alert, and remembers it.
+    pub fn set_alert_threshold(&self, percent: u32) -> Result<(), StintError> {
+        if !alerts::THRESHOLDS.contains(&percent) {
+            return Err(StintError::Message(
+                "Enter a whole percent from 50 to 100.".to_owned(),
+            ));
+        }
+        self.save_setting(alerts::THRESHOLD_SETTING, &percent.to_string())?;
+        self.alerts().threshold = percent;
+        self.listener.changed();
+        Ok(())
+    }
+
+    /// The usage alerts due now, each sent once: they are remembered as sent before
+    /// they are returned. Call after every change.
+    pub fn take_alerts(&self) -> Vec<UsageAlert> {
+        let mut state = self.state();
+        let mut alerts = self.alerts();
+        let due = alerts.take(&state.accounts, Timestamp::now());
+        // Retried on the next call when it fails; the alerts are not returned again.
+        if let Some(value) = alerts.unsaved() {
+            match state
+                .store_mut()
+                .map(|store| store.set_setting(alerts::SENT_SETTING, &value))
+            {
+                Some(Err(err)) => eprintln!("stint: remember the usage alerts sent: {err}"),
+                _ => alerts.saved(value),
+            }
+        }
+        due
     }
 
     /// Shows an account's usage in the menu bar, and remembers it.
@@ -303,6 +356,7 @@ impl Stint {
             state.accounts.retain(|account| account.id != id);
             drop(state);
             self.forget_pin(None, id);
+            self.alerts().forget(id);
             self.listener.changed();
             return Ok(());
         };
@@ -316,6 +370,7 @@ impl Stint {
             .remove_account(id)
             .map_err(|err| signin::store_failure(&err))?;
         self.forget_pin(Some(store), id);
+        self.alerts().forget(id);
         state.reload();
         drop(state);
         if let Some(key) = key
@@ -396,6 +451,19 @@ impl Stint {
 
     fn menu_bar(&self) -> MutexGuard<'_, MenuBar> {
         self.menu_bar.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn alerts(&self) -> MutexGuard<'_, alerts::Alerts> {
+        self.alerts.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn save_setting(&self, key: &str, value: &str) -> Result<(), StintError> {
+        if let Some(store) = self.state().store_mut() {
+            store
+                .set_setting(key, value)
+                .map_err(|err| signin::store_failure(&err))?;
+        }
+        Ok(())
     }
 
     fn last_refresh(&self) -> MutexGuard<'_, Instant> {
@@ -605,6 +673,29 @@ mod tests {
         stint.remove_account(accounts[3].id).unwrap();
         assert_eq!(stint.overview().pinned_account, Some(accounts[0].id));
         assert_eq!(stint.menu().status_text.as_deref(), Some("77%"));
+    }
+
+    #[test]
+    fn alert_settings_are_validated_and_shown() {
+        let counter = Arc::new(Counter::default());
+        let stint = Stint::new(Some("default".into()), counter).unwrap();
+        let overview = stint.overview();
+        assert!(overview.alerts_enabled);
+        assert_eq!(overview.alert_threshold, 90);
+        assert_eq!(stint.take_alerts(), []);
+
+        stint.set_alert_threshold(75).unwrap();
+        assert_eq!(stint.overview().alert_threshold, 75);
+        // Claude Personal is at 77%; Codex Work's 92% is rate limited, so old.
+        let sent = stint.take_alerts();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].subtitle, "Claude · Personal");
+        assert_eq!(stint.take_alerts(), []);
+        assert!(stint.set_alert_threshold(49).is_err());
+        assert!(stint.set_alert_threshold(101).is_err());
+
+        stint.set_alerts_enabled(false).unwrap();
+        assert!(!stint.overview().alerts_enabled);
     }
 
     #[test]

@@ -286,7 +286,7 @@ fn shown_windows<'a>(group: &[&'a QuotaWindow]) -> Vec<&'a QuotaWindow> {
 }
 
 /// A model group's name, from the scope a provider reports it under.
-fn scope_name(scope: &str) -> String {
+pub(crate) fn scope_name(scope: &str) -> String {
     match scope {
         "gemini" => "Gemini".to_owned(),
         "3p" => "Claude & GPT".to_owned(),

@@ -41,6 +41,9 @@ const RUN_LIMIT: Duration = Duration::from_secs(90);
 // A run's home older than this was left by a read that never cleaned up, such as one cut
 // short by a crash. It still holds a login, so it is removed.
 const STALE_RUN: Duration = Duration::from_mins(10);
+// Signed out, agy runs `open` on the Google sign-in link from its PATH. A read runs on a
+// schedule with nobody watching, so a run puts this in front of `open` to drop the link.
+const NO_BROWSER: &str = "/usr/bin/true";
 
 /// What a quota read found.
 pub(crate) struct Read {
@@ -96,7 +99,7 @@ async fn read(
     runs: &Path,
 ) -> Result<Read, ProviderError> {
     let (saved, run) = prepare(login, runs)?;
-    let mut command = tokio::process::Command::from(isolated(program, &run.home));
+    let mut command = tokio::process::Command::from(run.command(program)?);
     command
         .args(USAGE)
         .current_dir(&run.work)
@@ -123,7 +126,7 @@ async fn read_plan(
     runs: &Path,
 ) -> Result<Plan, ProviderError> {
     let (saved, run) = prepare(login, runs)?;
-    let command = tokio::process::Command::from(isolated(program, &run.home));
+    let command = tokio::process::Command::from(run.command(program)?);
     let plan = tokio::time::timeout(RUN_LIMIT, tier::ask(command, &run.work))
         .await
         .map_err(|_| {
@@ -181,25 +184,49 @@ fn remove_stale_runs(runs: &Path) {
     }
 }
 
-/// A private home and working directory for one quota read, removed when dropped.
+/// A private home, working directory, and `PATH` entry for one read, removed when dropped.
 struct Run {
     root: PathBuf,
     home: PathBuf,
     work: PathBuf,
+    bin: PathBuf,
 }
 
 impl Run {
     fn create(runs: &Path) -> Result<Self, ProviderError> {
         let root = runs.join(signin::random_name());
-        let (home, work) = (root.join("home"), root.join("work"));
-        for dir in [&home, &work] {
+        let (home, work, bin) = (root.join("home"), root.join("work"), root.join("bin"));
+        for dir in [&home, &work, &bin] {
             fs::DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)
                 .create(dir)
                 .map_err(ProviderError::io(dir))?;
         }
-        Ok(Self { root, home, work })
+        // A link, not a written script: a child forked while a script is open for writing
+        // would make running it fail with "Text file busy".
+        let open = bin.join("open");
+        std::os::unix::fs::symlink(NO_BROWSER, &open).map_err(ProviderError::io(&open))?;
+        Ok(Self {
+            root,
+            home,
+            work,
+            bin,
+        })
+    }
+
+    /// Runs `program` isolated in this run's home, unable to open a browser.
+    fn command(&self, program: &Path) -> Result<Command, ProviderError> {
+        let mut command = isolated(program, &self.home);
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let dirs = std::iter::once(self.bin.clone()).chain(std::env::split_paths(&path));
+        // Joining fails only when `bin` holds ':'. Running agy without it in front could
+        // open a browser, so the read fails instead.
+        let path = std::env::join_paths(dirs).map_err(|_| {
+            ProviderError::CliFailed(format!("{} cannot be on PATH", self.bin.display()))
+        })?;
+        command.env("PATH", path);
+        Ok(command)
     }
 }
 
@@ -252,7 +279,7 @@ mod tests {
         path.to_path_buf()
     }
 
-    // Plays agy: checks it was isolated, prints `reply`, and may renew the login in place.
+    // Plays agy: checks it was isolated and cannot open a browser, prints `reply`, and may renew the login in place.
     fn fake_agy(dir: &Path, reply: &str, renew: bool, exit: i32) -> PathBuf {
         let renewed = if renew {
             let mut value = saved();
@@ -266,6 +293,7 @@ mod tests {
         let script = format!(
             "#!/bin/sh
              [ \"${FILE_STORAGE}\" = 1 ] || exit 9
+             [ \"$(readlink \"$(command -v open)\")\" = {NO_BROWSER} ] || exit 5
              [ -z \"$GEMINI_API_KEY\" ] || exit 9
              grep -q refresh \"$HOME/.gemini/antigravity-cli/antigravity-oauth-token\" || exit 8
              {renewed}
@@ -275,7 +303,7 @@ mod tests {
         install(&dir.join("agy"), &script)
     }
 
-    // Plays `agy acp`: answers initialize and session/new, with a notification between,
+    // Plays `agy acp`: checks it cannot open a browser, answers initialize and session/new, with a notification between,
     // may renew the login, then stays up like the real server until it is killed.
     fn fake_acp(dir: &Path, session: &str, renew: bool) -> PathBuf {
         let renewed = if renew {
@@ -291,6 +319,7 @@ mod tests {
             "#!/bin/sh
              [ \"$1\" = acp ] || exit 7
              [ \"${FILE_STORAGE}\" = 1 ] || exit 9
+             [ \"$(readlink \"$(command -v open)\")\" = {NO_BROWSER} ] || exit 5
              read -r line
              case \"$line\" in *initialize*) ;; *) exit 6;; esac
              echo '{{\"jsonrpc\":\"2.0\",\"method\":\"notice\"}}'
@@ -402,6 +431,14 @@ mod tests {
         remove_stale_runs(dir.path());
         assert!(!stale.exists());
         assert!(fresh.exists());
+    }
+
+    #[test]
+    fn a_read_that_cannot_block_the_browser_does_not_run() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agy = fake_agy(dir.path(), &testdata("usage.json"), false, 0);
+        let err = run(&agy, &login(), &dir.path().join("a:b")).err().unwrap();
+        assert!(matches!(err, ProviderError::CliFailed(_)), "{err}");
     }
 
     #[test]

@@ -99,7 +99,7 @@ async fn read(
     runs: &Path,
 ) -> Result<Read, ProviderError> {
     let (saved, run) = prepare(login, runs)?;
-    let mut command = tokio::process::Command::from(run.command(program));
+    let mut command = tokio::process::Command::from(run.command(program)?);
     command
         .args(USAGE)
         .current_dir(&run.work)
@@ -126,7 +126,7 @@ async fn read_plan(
     runs: &Path,
 ) -> Result<Plan, ProviderError> {
     let (saved, run) = prepare(login, runs)?;
-    let command = tokio::process::Command::from(run.command(program));
+    let command = tokio::process::Command::from(run.command(program)?);
     let plan = tokio::time::timeout(RUN_LIMIT, tier::ask(command, &run.work))
         .await
         .map_err(|_| {
@@ -216,15 +216,17 @@ impl Run {
     }
 
     /// Runs `program` isolated in this run's home, unable to open a browser.
-    fn command(&self, program: &Path) -> Command {
+    fn command(&self, program: &Path) -> Result<Command, ProviderError> {
         let mut command = isolated(program, &self.home);
         let path = std::env::var_os("PATH").unwrap_or_default();
         let dirs = std::iter::once(self.bin.clone()).chain(std::env::split_paths(&path));
-        // Joining fails only on a directory holding ':', which then is left out.
-        if let Ok(path) = std::env::join_paths(dirs) {
-            command.env("PATH", path);
-        }
-        command
+        // Joining fails only when `bin` holds ':'. Running agy without it in front could
+        // open a browser, so the read fails instead.
+        let path = std::env::join_paths(dirs).map_err(|_| {
+            ProviderError::CliFailed(format!("{} cannot be on PATH", self.bin.display()))
+        })?;
+        command.env("PATH", path);
+        Ok(command)
     }
 }
 
@@ -429,6 +431,14 @@ mod tests {
         remove_stale_runs(dir.path());
         assert!(!stale.exists());
         assert!(fresh.exists());
+    }
+
+    #[test]
+    fn a_read_that_cannot_block_the_browser_does_not_run() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agy = fake_agy(dir.path(), &testdata("usage.json"), false, 0);
+        let err = run(&agy, &login(), &dir.path().join("a:b")).err().unwrap();
+        assert!(matches!(err, ProviderError::CliFailed(_)), "{err}");
     }
 
     #[test]

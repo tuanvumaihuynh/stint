@@ -4,9 +4,11 @@ use stint_core::{Percentage, QuotaWindow, WindowKind};
 
 use crate::error::ProviderError;
 
-// agy's error when it has no usable login: "authentication failed or timed out", or
-// "authentication required" without a terminal.
-const SIGNED_OUT: &str = "authentication";
+// agy's errors when it has no usable login: "authentication failed or timed out",
+// "authentication required" without a terminal, or `agy usage`'s "Please sign in".
+const SIGNED_OUT: [&str; 2] = ["authentication", "please sign in"];
+// What agy before 1.5.22, which has no `usage` subcommand, prints for `agy usage`.
+const NO_USAGE_COMMAND: &str = "unexpected argument \"usage\"";
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
@@ -45,14 +47,31 @@ struct Bucket {
     disabled: bool,
 }
 
-/// Reads what `agy -p /usage --output-format json` printed and how it exited: each model
+/// Whether agy refused `agy usage` because it predates the subcommand.
+pub(super) fn is_unsupported_subcommand(stderr: &[u8]) -> bool {
+    String::from_utf8_lossy(stderr)
+        .to_lowercase()
+        .contains(NO_USAGE_COMMAND)
+}
+
+fn says_signed_out(text: &str) -> bool {
+    let text = text.to_lowercase();
+    SIGNED_OUT.iter().any(|phrase| text.contains(phrase))
+}
+
+/// Reads what `agy usage --json` (or `agy -p /usage --output-format json`) printed and how
+/// it exited: each model
 /// group's five-hour and weekly windows, scoped to the group, such as `gemini` or `3p` for
 /// Claude and GPT models.
 ///
 /// Disabled buckets, buckets without a remaining fraction, and windows of other lengths
-/// are left out. A window reported twice keeps its most used reading. agy's own error text
-/// is never passed on.
-pub(super) fn read(stdout: &[u8], code: Option<i32>) -> Result<Vec<QuotaWindow>, ProviderError> {
+/// are left out, as are reset times at the Unix epoch. A window reported twice keeps its
+/// most used reading. agy's own output is never passed on.
+pub(super) fn read(
+    stdout: &[u8],
+    stderr: &[u8],
+    code: Option<i32>,
+) -> Result<Vec<QuotaWindow>, ProviderError> {
     let reply = reply(stdout);
     let succeeded = code == Some(0)
         && reply
@@ -62,7 +81,8 @@ pub(super) fn read(stdout: &[u8], code: Option<i32>) -> Result<Vec<QuotaWindow>,
         let signed_out = reply
             .as_ref()
             .and_then(|reply| reply.error.as_deref())
-            .is_some_and(|error| error.to_ascii_lowercase().contains(SIGNED_OUT));
+            .is_some_and(says_signed_out)
+            || says_signed_out(&String::from_utf8_lossy(stderr));
         return Err(if signed_out {
             ProviderError::SignInExpired
         } else {
@@ -146,7 +166,9 @@ fn window(group: &Group, bucket: &Bucket) -> Option<QuotaWindow> {
         resets_at: bucket
             .reset_time
             .as_deref()
-            .and_then(|at| at.parse::<Timestamp>().ok()),
+            .and_then(|at| at.parse::<Timestamp>().ok())
+            // agy reports the epoch for a bucket whose window has not started.
+            .filter(|at| at.as_millisecond() > 0),
     })
 }
 
@@ -166,7 +188,7 @@ mod tests {
 
     #[test]
     fn recorded_usage_scopes_windows_to_groups() {
-        let windows = read(USAGE, Some(0)).unwrap();
+        let windows = read(USAGE, b"", Some(0)).unwrap();
         let expected = [
             (WindowKind::SevenDay, "gemini", 36.718),
             (WindowKind::FiveHour, "gemini", 0.0),
@@ -183,9 +205,62 @@ mod tests {
     }
 
     #[test]
+    fn signed_out_stderr_means_sign_in_again() {
+        let stderr = b"Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.\n";
+        assert!(matches!(
+            read(b"", stderr, Some(1)),
+            Err(ProviderError::SignInExpired)
+        ));
+    }
+
+    #[test]
+    fn other_stderr_is_never_passed_on() {
+        let err = read(b"", b"Error: quota backend exploded at SECRET-42", Some(2)).unwrap_err();
+        assert!(matches!(&err, ProviderError::CliFailed(how) if how == "exit code 2"));
+        assert!(!err.to_string().contains("SECRET"), "{err}");
+    }
+
+    #[test]
+    fn old_agy_refuses_the_usage_subcommand() {
+        assert!(is_unsupported_subcommand(
+            b"error: unexpected argument \"usage\" found\n"
+        ));
+        assert!(!is_unsupported_subcommand(b"Error: Please sign in"));
+        assert!(!is_unsupported_subcommand(b""));
+    }
+
+    #[test]
+    fn epoch_resets_are_dropped() {
+        let stdout = wrap(
+            r#"[{"name":"G","buckets":[
+                {"id":"a-5h","remaining_fraction":1.0,"reset_time":"1970-01-01T00:00:00Z"},
+                {"id":"a-weekly","remaining_fraction":0.5,"reset_time":"2026-12-20T00:00:00Z"}]}]"#,
+        );
+        let windows = read(&stdout, b"", Some(0)).unwrap();
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0].resets_at, None);
+        assert_eq!(
+            windows[1].resets_at,
+            Some("2026-12-20T00:00:00Z".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn buckets_without_a_remaining_fraction_are_skipped() {
+        let stdout = wrap(
+            r#"[{"name":"G","buckets":[
+                {"id":"a-5h","reset_time":"1970-01-01T00:00:00Z"},
+                {"id":"a-weekly","remaining_fraction":0.75}]}]"#,
+        );
+        let windows = read(&stdout, b"", Some(0)).unwrap();
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].kind, WindowKind::SevenDay);
+    }
+
+    #[test]
     fn signed_out_means_sign_in_again() {
         assert!(matches!(
-            read(SIGNED_OUT, Some(1)),
+            read(SIGNED_OUT, b"", Some(1)),
             Err(ProviderError::SignInExpired)
         ));
     }
@@ -193,18 +268,18 @@ mod tests {
     #[test]
     fn other_failures_say_how_agy_exited() {
         let failed = br#"{"status":"ERROR","error":"quota service unavailable"}"#;
-        let err = read(failed, Some(3)).unwrap_err();
+        let err = read(failed, b"", Some(3)).unwrap_err();
         assert!(matches!(&err, ProviderError::CliFailed(how) if how == "exit code 3"));
         assert!(!err.to_string().contains("unavailable"));
         assert!(matches!(
-            read(b"not json", None),
+            read(b"not json", b"", None),
             Err(ProviderError::CliFailed(_))
         ));
         // A success exit without a successful answer is still a failure.
-        assert!(read(b"", Some(0)).is_err());
+        assert!(read(b"", b"", Some(0)).is_err());
         let author = br#"{"status":"ERROR","error":"unknown author"}"#;
         assert!(matches!(
-            read(author, Some(1)),
+            read(author, b"", Some(1)),
             Err(ProviderError::CliFailed(_))
         ));
     }
@@ -212,7 +287,7 @@ mod tests {
     #[test]
     fn an_answer_without_quota_is_a_failure() {
         assert!(matches!(
-            read(&wrap("[]"), Some(0)),
+            read(&wrap("[]"), b"", Some(0)),
             Err(ProviderError::CliFailed(_))
         ));
     }
@@ -223,7 +298,7 @@ mod tests {
         stdout.extend(wrap(
             r#"[{"name":"Gemini Models","buckets":[{"window":"5h","remaining_fraction":0.25}]}]"#,
         ));
-        let windows = read(&stdout, Some(0)).unwrap();
+        let windows = read(&stdout, b"", Some(0)).unwrap();
         assert_eq!(windows.len(), 1);
         assert_eq!(windows[0].scope.as_deref(), Some("gemini models"));
         assert!((windows[0].used.get() - 75.0).abs() < 1e-9);
@@ -240,7 +315,7 @@ mod tests {
                 {"id":"x-5h","remaining_fraction":0.9},
                 {"id":"x-5h","remaining_fraction":0.2}]}]"#,
         );
-        let windows = read(&stdout, Some(0)).unwrap();
+        let windows = read(&stdout, b"", Some(0)).unwrap();
         assert_eq!(windows.len(), 1);
         assert_eq!(windows[0].scope.as_deref(), Some("x"));
         assert!((windows[0].used.get() - 80.0).abs() < 1e-9);

@@ -49,6 +49,9 @@ pub struct AntigravityLogin {
     /// which has to sign in again.
     #[serde(default)]
     pub(crate) agy: Option<serde_json::Value>,
+    /// Whether `agy` uses its unified login file and session marker.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) unified: bool,
 }
 
 // Tokens never reach logs.
@@ -68,6 +71,7 @@ impl fmt::Debug for Credential {
             Self::Antigravity(login) => f
                 .debug_struct("Antigravity")
                 .field("from_agy", &login.agy.is_some())
+                .field("unified", &login.unified)
                 .finish_non_exhaustive(),
         }
     }
@@ -306,8 +310,38 @@ mod tests {
         let record: Record = serde_json::from_str(old).unwrap();
         assert_eq!(
             record.credential,
-            Credential::Antigravity(AntigravityLogin { agy: None })
+            Credential::Antigravity(AntigravityLogin {
+                agy: None,
+                unified: false
+            })
         );
+    }
+
+    #[test]
+    fn legacy_antigravity_logins_stay_legacy() {
+        let old = r#"{"version":1,"provider":"antigravity","agy":{"token":{"refresh_token":"r"}}}"#;
+        let record: Record = serde_json::from_str(old).unwrap();
+        let Credential::Antigravity(login) = &record.credential else {
+            panic!("not an Antigravity login");
+        };
+        assert!(!login.unified);
+        let json = serde_json::to_string(&record).unwrap();
+        assert!(!json.contains("unified"), "{json}");
+    }
+
+    #[test]
+    fn unified_antigravity_logins_round_trip() {
+        let record = Record {
+            version: VERSION,
+            credential: Credential::Antigravity(AntigravityLogin {
+                agy: Some(serde_json::json!({"token": {"refresh_token": "r"}})),
+                unified: true,
+            }),
+        };
+        let json = serde_json::to_string(&record).unwrap();
+        assert!(json.contains(r#""unified":true"#), "{json}");
+        let back: Record = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.credential, record.credential);
     }
 
     #[test]

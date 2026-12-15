@@ -26,13 +26,20 @@ pub(crate) const PROGRAM: &str = "agy";
 // Keeps agy's login in files under its home instead of the Keychain item it shares.
 const FILE_STORAGE: &str = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE";
 // Variables that would point agy at an API key instead of the account's Google login.
-const UNSET: [&str; 3] = [
+// The last two pick agy's login source, which the saved login decides instead.
+const UNSET: [&str; 5] = [
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
     "GOOGLE_GENAI_USE_VERTEXAI",
+    "AGY_ADC_AUTH",
+    "AGY_UNIFIED_LOGIN",
 ];
-// Spends no model tokens. Signed out, it asks for a sign-in first.
-const USAGE: [&str; 4] = ["-p", "/usage", "--output-format", "json"];
+// A run must not replace the installed agy behind the person's back.
+const DISABLE_AUTO_UPDATE: &str = "AGY_CLI_DISABLE_AUTO_UPDATE";
+// Spends no model tokens. Signed out, it exits at once.
+const USAGE: [&str; 2] = ["usage", "--json"];
+// The same read for agy before 1.5.22. Signed out, it asks for a sign-in first.
+const LEGACY_USAGE: [&str; 4] = ["-p", "/usage", "--output-format", "json"];
 // agy refuses an interactive sign-in without a controlling terminal, which an app started
 // from Finder lacks, so the sign-in runs under script(1) to get one.
 const SCRIPT: &str = "/usr/bin/script";
@@ -64,18 +71,23 @@ pub(crate) struct Plan {
 /// reads the code the callback page shows from stdin, then reads quota once.
 pub(crate) fn sign_in_command(agy: &Path, home: &Path) -> Command {
     let mut command = isolated(SCRIPT, home);
-    command.args(["-q", "/dev/null"]).arg(agy).args(USAGE);
+    // Not `agy usage`: signed out, it exits instead of starting the sign-in.
+    command
+        .args(["-q", "/dev/null"])
+        .arg(agy)
+        .args(LEGACY_USAGE);
     command
 }
 
 /// Reads the login a finished sign-in left in `home`.
 pub(crate) fn import(home: &Path) -> Result<Enrolled, ProviderError> {
-    let document = login::load(&login::token_file(home))?;
+    let document = login::load_home(home)?;
     Ok(Enrolled {
         email: document.email,
         plan: document.plan,
         credential: Credential::Antigravity(AntigravityLogin {
             agy: Some(document.value),
+            unified: document.unified,
         }),
     })
 }
@@ -99,25 +111,36 @@ async fn read(
     runs: &Path,
 ) -> Result<Read, ProviderError> {
     let (saved, run) = prepare(login, runs)?;
-    let mut command = tokio::process::Command::from(run.command(program)?);
-    command
-        .args(USAGE)
-        .current_dir(&run.work)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    let output = tokio::time::timeout(RUN_LIMIT, command.output())
-        .await
-        .map_err(|_| {
-            ProviderError::CliFailed(format!("no answer within {} s", RUN_LIMIT.as_secs()))
-        })?
-        .map_err(ProviderError::io(program))?;
-    let windows = usage::read(&output.stdout, output.status.code())?;
+    let mut output = run_usage(program, &run, &USAGE).await?;
+    if output.status.code() != Some(0) && usage::is_unsupported_subcommand(&output.stderr) {
+        output = run_usage(program, &run, &LEGACY_USAGE).await?;
+    }
+    let windows = usage::read(&output.stdout, &output.stderr, output.status.code())?;
     Ok(Read {
         windows,
         renewed: renewed(&run, &saved),
     })
+}
+
+async fn run_usage(
+    program: &Path,
+    run: &Run,
+    args: &[&str],
+) -> Result<std::process::Output, ProviderError> {
+    let mut command = tokio::process::Command::from(run.command(program)?);
+    command
+        .args(args)
+        .current_dir(&run.work)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    tokio::time::timeout(RUN_LIMIT, command.output())
+        .await
+        .map_err(|_| {
+            ProviderError::CliFailed(format!("no answer within {} s", RUN_LIMIT.as_secs()))
+        })?
+        .map_err(ProviderError::io(program))
 }
 
 async fn read_plan(
@@ -142,26 +165,33 @@ async fn read_plan(
 fn prepare(login: &AntigravityLogin, runs: &Path) -> Result<(login::Document, Run), ProviderError> {
     // Logins saved before Stint signed in through agy cannot be handed to it.
     let saved = login.agy.as_ref().ok_or(ProviderError::SignInExpired)?;
-    let saved = login::Document::read(saved.clone())?;
+    let saved = login::Document::read(saved.clone(), login.unified)?;
     remove_stale_runs(runs);
     let run = Run::create(runs)?;
-    login::write(&login::token_file(&run.home), &saved.value)?;
+    login::write_home(&run.home, &saved.value, saved.unified)?;
     Ok((saved, run))
 }
 
 /// The login agy left in the run's home, when it differs from the one handed to it.
 fn renewed(run: &Run, saved: &login::Document) -> Option<AntigravityLogin> {
-    login::load(&login::token_file(&run.home))
+    login::load_home(&run.home)
         .ok()
-        .filter(|left| left.value != saved.value && left.email == saved.email)
+        .filter(|left| {
+            (left.value != saved.value || left.unified != saved.unified)
+                && (saved.email.is_none() || left.email.is_none() || left.email == saved.email)
+        })
         .map(|left| AntigravityLogin {
             agy: Some(left.value),
+            unified: left.unified,
         })
 }
 
 fn isolated(program: impl AsRef<OsStr>, home: &Path) -> Command {
     let mut command = Command::new(program);
-    command.env("HOME", home).env(FILE_STORAGE, "1");
+    command
+        .env("HOME", home)
+        .env(FILE_STORAGE, "1")
+        .env(DISABLE_AUTO_UPDATE, "true");
     for name in UNSET {
         command.env_remove(name);
     }
@@ -261,7 +291,38 @@ mod tests {
     }
 
     fn login() -> AntigravityLogin {
-        AntigravityLogin { agy: Some(saved()) }
+        AntigravityLogin {
+            agy: Some(saved()),
+            unified: false,
+        }
+    }
+
+    fn renewed_value() -> serde_json::Value {
+        let mut value = saved();
+        value["token"]["access_token"] = json!("new-access");
+        value
+    }
+
+    // Shell lines that fail unless agy runs isolated and cannot open a browser.
+    fn isolation_checks() -> String {
+        format!(
+            "[ \"${FILE_STORAGE}\" = 1 ] || exit 9
+             [ \"${DISABLE_AUTO_UPDATE}\" = true ] || exit 9
+             [ -z \"$GEMINI_API_KEY$AGY_ADC_AUTH$AGY_UNIFIED_LOGIN\" ] || exit 9
+             [ \"$(readlink \"$(command -v open)\")\" = {NO_BROWSER} ] || exit 5"
+        )
+    }
+
+    // Plays agy: checks it was isolated, then runs `body`.
+    fn fake(dir: &Path, body: &str) -> PathBuf {
+        let checks = isolation_checks();
+        let script = format!(
+            "#!/bin/sh
+             {checks}
+             cat \"$HOME\"/.gemini/antigravity-cli/antigravity-oauth-token* | grep -q refresh || exit 8
+             {body}"
+        );
+        install(&dir.join("agy"), &script)
     }
 
     // Writes an executable script from a child shell. Writing it from the test process
@@ -279,47 +340,44 @@ mod tests {
         path.to_path_buf()
     }
 
-    // Plays agy: checks it was isolated and cannot open a browser, prints `reply`, and may renew the login in place.
+    // Plays agy answering `agy usage --json`: prints `reply`, and may renew the login in
+    // place.
     fn fake_agy(dir: &Path, reply: &str, renew: bool, exit: i32) -> PathBuf {
         let renewed = if renew {
-            let mut value = saved();
-            value["token"]["access_token"] = json!("new-access");
             format!(
-                "printf '%s' '{value}' > \"$HOME/.gemini/antigravity-cli/antigravity-oauth-token\""
+                "printf '%s' '{}' > \"$HOME/.gemini/antigravity-cli/antigravity-oauth-token\"",
+                renewed_value()
             )
         } else {
             String::new()
         };
-        let script = format!(
-            "#!/bin/sh
-             [ \"${FILE_STORAGE}\" = 1 ] || exit 9
-             [ \"$(readlink \"$(command -v open)\")\" = {NO_BROWSER} ] || exit 5
-             [ -z \"$GEMINI_API_KEY\" ] || exit 9
-             grep -q refresh \"$HOME/.gemini/antigravity-cli/antigravity-oauth-token\" || exit 8
-             {renewed}
-             cat '{reply}'
-             exit {exit}"
-        );
-        install(&dir.join("agy"), &script)
+        fake(
+            dir,
+            &format!(
+                "[ \"$*\" = 'usage --json' ] || exit 4
+                 {renewed}
+                 cat '{reply}'
+                 exit {exit}"
+            ),
+        )
     }
 
     // Plays `agy acp`: checks it cannot open a browser, answers initialize and session/new, with a notification between,
     // may renew the login, then stays up like the real server until it is killed.
     fn fake_acp(dir: &Path, session: &str, renew: bool) -> PathBuf {
         let renewed = if renew {
-            let mut value = saved();
-            value["token"]["access_token"] = json!("new-access");
             format!(
-                "printf '%s' '{value}' > \"$HOME/.gemini/antigravity-cli/antigravity-oauth-token\""
+                "printf '%s' '{}' > \"$HOME/.gemini/antigravity-cli/antigravity-oauth-token\"",
+                renewed_value()
             )
         } else {
             String::new()
         };
+        let checks = isolation_checks();
         let script = format!(
             "#!/bin/sh
              [ \"$1\" = acp ] || exit 7
-             [ \"${FILE_STORAGE}\" = 1 ] || exit 9
-             [ \"$(readlink \"$(command -v open)\")\" = {NO_BROWSER} ] || exit 5
+             {checks}
              read -r line
              case \"$line\" in *initialize*) ;; *) exit 6;; esac
              echo '{{\"jsonrpc\":\"2.0\",\"method\":\"notice\"}}'
@@ -461,7 +519,10 @@ mod tests {
     fn logins_from_before_agy_must_sign_in_again() {
         let dir = tempfile::TempDir::new().unwrap();
         let agy = fake_agy(dir.path(), &testdata("usage.json"), false, 0);
-        let old = AntigravityLogin { agy: None };
+        let old = AntigravityLogin {
+            agy: None,
+            unified: false,
+        };
         let err = run(&agy, &old, &dir.path().join("runs")).err().unwrap();
         assert!(matches!(err, ProviderError::SignInExpired), "{err}");
     }
@@ -469,12 +530,18 @@ mod tests {
     #[test]
     fn import_reads_the_login_agy_saved() {
         let dir = tempfile::TempDir::new().unwrap();
-        login::write(&login::token_file(dir.path()), &saved()).unwrap();
+        login::write_home(dir.path(), &saved(), false).unwrap();
         let enrolled = import(dir.path()).unwrap();
         assert_eq!(enrolled.email.as_deref(), Some("someone@example.com"));
         assert_eq!(enrolled.plan, None);
         assert!(
-            matches!(&enrolled.credential, Credential::Antigravity(login) if login.agy == Some(saved()))
+            matches!(&enrolled.credential, Credential::Antigravity(login) if *login == self::login())
+        );
+        let unified = tempfile::TempDir::new().unwrap();
+        login::write_home(unified.path(), &saved(), true).unwrap();
+        let enrolled = import(unified.path()).unwrap();
+        assert!(
+            matches!(&enrolled.credential, Credential::Antigravity(login) if login.unified && login.agy == Some(saved()))
         );
         let empty = tempfile::TempDir::new().unwrap();
         assert!(matches!(
@@ -509,6 +576,67 @@ mod tests {
         };
         assert_eq!(env("HOME"), Some(Some(OsString::from(home))));
         assert_eq!(env(FILE_STORAGE), Some(Some(OsString::from("1"))));
-        assert_eq!(env("GEMINI_API_KEY"), Some(None));
+        assert_eq!(env(DISABLE_AUTO_UPDATE), Some(Some(OsString::from("true"))));
+        for name in ["GEMINI_API_KEY", "AGY_ADC_AUTH", "AGY_UNIFIED_LOGIN"] {
+            assert_eq!(env(name), Some(None), "{name}");
+        }
+    }
+
+    #[test]
+    fn old_agy_falls_back_to_the_usage_prompt() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let reply = testdata("usage.json");
+        let agy = fake(
+            dir.path(),
+            &format!(
+                "if [ \"$*\" = 'usage --json' ]; then
+                   echo 'error: unexpected argument \"usage\" found' >&2
+                   exit 2
+                 fi
+                 [ \"$*\" = '-p /usage --output-format json' ] || exit 4
+                 cat '{reply}'"
+            ),
+        );
+        let read = run(&agy, &login(), &dir.path().join("runs")).unwrap();
+        assert_eq!(read.windows.len(), 4);
+    }
+
+    #[test]
+    fn a_sign_in_request_on_stderr_means_sign_in_again() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agy = fake(
+            dir.path(),
+            "echo 'Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.' >&2
+             exit 1",
+        );
+        let err = run(&agy, &login(), &dir.path().join("runs")).err().unwrap();
+        assert!(matches!(err, ProviderError::SignInExpired), "{err}");
+    }
+
+    #[test]
+    fn unified_logins_are_handed_over_and_kept_unified() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let reply = testdata("usage.json");
+        let agy = fake(
+            dir.path(),
+            &format!(
+                "cli=\"$HOME/.gemini/antigravity-cli\"
+                 [ -f \"$cli/antigravity-oauth-token-unified-session\" ] || exit 3
+                 grep -q refresh \"$cli/antigravity-oauth-token-unified\" || exit 3
+                 [ ! -e \"$cli/antigravity-oauth-token\" ] || exit 3
+                 printf '%s' '{}' > \"$cli/antigravity-oauth-token-unified\"
+                 cat '{reply}'",
+                renewed_value()
+            ),
+        );
+        let unified = AntigravityLogin {
+            agy: Some(saved()),
+            unified: true,
+        };
+        let read = run(&agy, &unified, &dir.path().join("runs")).unwrap();
+        assert_eq!(read.windows.len(), 4);
+        let renewed = read.renewed.unwrap();
+        assert!(renewed.unified);
+        assert_eq!(renewed.agy, Some(renewed_value()));
     }
 }
